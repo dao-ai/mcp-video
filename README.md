@@ -153,7 +153,9 @@ npm run narrate          # 只做旁白（zh-CN-XiaoxiaoNeural，+10%）
 powershell -File scripts\render-brief.ps1              # 全链路（-Force 重出 / -DryRun 只解析 / -NoVoice 纯字卡 / -NoBgm 不垫乐 / -BgmVolume 0.25）
 ```
 
-实测 5 条要闻出 70.1s 成片（1080x1920、30fps、8.9MB、带旁白），采集 2102 帧约 140ms/帧，全流程约 6 分钟，零 API 成本（edge-tts 免费）。设计取舍、镜头节奏、旁白对齐、失败处理见 [docs/brief-video-pipeline.md](docs/brief-video-pipeline.md)。
+实测 5 条要闻出 70.1s 成片（1080x1920、30fps、8.9MB、带旁白与垫乐），采集 2102 帧约 140ms/帧，全流程约 6 分钟，零 API 成本（edge-tts 免费）。设计取舍、镜头节奏、旁白对齐、配乐、封面、失败处理见 [docs/brief-video-pipeline.md](docs/brief-video-pipeline.md)。
+
+出片后还会自动截一张竖版封面（`/render/cover` 静态页，1080x1920），单独出：`node dist\index.js still --page /render/cover --size vertical --name brief-cover`。
 
 ## 客户端配置
 

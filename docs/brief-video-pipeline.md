@@ -50,6 +50,14 @@
 - 参数：CLI `--bgm <路径> --bgm-volume 0.25`；MCP `render_video` 的 `bgmPath` / `bgmVolume`；流水线脚本 `-NoBgm` 关掉、`-BgmVolume 0.25` 调节、`-BgmPath` 换曲。
 - 音量校验：`ffmpeg -i x.mp4 -af volumedetect -f null NUL`。带 BGM 后人声成片 mean 仍约 −23dB、max −5dB 左右（垫乐只抬高零点几 dB，说明确实压在下面且没削顶）。
 
+## 二·七、竖版封面
+
+- 页面：`E:\ai\nextjs\src\app\render\cover\page.tsx`，纯静态一屏（无动画、无时间轴），读同一份 `data/brief-latest.json`，出 `1080x1920`。
+- 版面顺序：品牌条 + 日期 → `AI 每日要闻` → 大标题（92px）→ 强调线 → 导语 → 01–05 五条小标题 → 「一句判断」引文 → 底部 `今日 5 条要闻 · N 秒听完` + 免责声明。
+- 不改用开场动画帧当封面，原因有三：那一帧底部带进度条和 `01 / 70s`、导语是被截断的 40 字（带省略号）、版面靠中偏下留白不均。封面页单独排版，导语和判断句都去了尾巴省略号。
+- 出图：`node dist/index.js still --page /render/cover --size vertical --name brief-<date>-cover`，1 次截图约 2 秒。
+- 已接进流水线：`render-brief.ps1` 出片后自动出封面，写进同一个锁文件（第二行 `cover<TAB>路径`）；封面失败只记日志，不影响成片。
+
 ## 三、页面与画面
 
 - `E:\ai\nextjs\src\app\render\brief\page.tsx`：服务端组件，`await connection()` 后每次请求现读 `data/brief-latest.json`（Next 16 开了 `cacheComponents`，不能用 `export const dynamic`，动态边界必须走 Suspense + connection）。
@@ -109,5 +117,5 @@ powershell ... -File ...\render-brief.ps1 -BgmVolume 0.18            # 调 BGM �
 
 1. ~~**配乐**：再来一条 BGM 轨，`amix` 压到 −18dB 垫底~~ 已完成，见「二·六」。换曲直接替换 `assets/bgm/tech-news.m4a`，或给 `render-brief.ps1` 加 `-BgmPath`。
 2. **投放**：成片目前落在 `renders/`；要自动推飞书/公众号/抖音，需要另加发布环节（飞书消息必须含「热点」关键词，且不要和晨报双卡混发）。
-3. **封面**：`node dist/index.js still --page /render/brief --at 1.5` 可直接出竖版封面图，和公众号封面套同一套视觉。
+3. ~~**封面**：`still --page /render/cover --size vertical` 出竖版封面~~ 已完成，见「二·七」，并已接进流水线自动出图。
 4. **字数/语速自适应**：条目多或稿子长时，按目标时长反算语速（当前固定 `+10%`，70s 片子对抖音偏长，想压到 55s 左右可试 `+20%`）。

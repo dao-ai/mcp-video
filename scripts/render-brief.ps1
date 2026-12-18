@@ -197,6 +197,32 @@ try {
   Set-Content -Path $LockFile -Value ("{0}`t{1}" -f $Date, $result.output) -Encoding UTF8
   Write-Log ("出片完成：{0} · {1} MB · {2} 帧 · 耗时 {3}s" -f $result.output, $sizeMB, $result.frames, $result.elapsedSec)
 
+  # 3.5 同步出一张竖版封面（静态页 /render/cover，失败不影响成片）
+  try {
+    $coverJson = Join-Path $LogDir 'brief-cover-last.json'
+    $coverErr = Join-Path $LogDir 'brief-cover-last.err.log'
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    Push-Location $ProjectDir
+    try {
+      & $node 'dist\index.js' 'still' '--page' '/render/cover' '--size' 'vertical' '--name' "brief-$Date-cover" '--out-dir' $OutputDir 1> $coverJson 2> $coverErr
+      $coverCode = $LASTEXITCODE
+    } finally {
+      Pop-Location
+      $ErrorActionPreference = $oldEap
+    }
+    if ($coverCode -eq 0 -and (Test-Path $coverJson)) {
+      $cover = (Get-Content $coverJson -Raw -Encoding UTF8 | ConvertFrom-Json).output
+      Write-Log ("封面已出：{0}" -f $cover)
+      Add-Content -Path $LockFile -Value ("cover`t{0}" -f $cover) -Encoding UTF8
+    } else {
+      $tail = if (Test-Path $coverErr) { (Get-Content $coverErr -Tail 3 -Encoding UTF8) -join ' | ' } else { '' }
+      Write-Log ("封面生成失败（exit $coverCode），成片不受影响：$tail")
+    }
+  } catch {
+    Write-Log ("封面生成异常，成片不受影响：" + $_.Exception.Message)
+  }
+
   if ($serverStarted -and (-not $KeepServer)) {
     Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
       Where-Object { $_.CommandLine -like "*$NextDir*" } |
