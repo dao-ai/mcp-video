@@ -1,5 +1,7 @@
 # nextjs-video-mcp
 
+![CI](https://github.com/dao-ai/mcp-video/actions/workflows/ci.yml/badge.svg)
+
 把 **Next.js 页面当画布出视频** 的 MCP 服务。智能体（Claude Code / Cursor / 任何支持 MCP 的客户端）调用工具，服务用真实 Chrome 逐帧定位动画并截图，再用 ffmpeg 编码成 H.264 MP4。
 
 独立项目，不绑定某个仓库：渲染目标是任意跑得起来的 Next.js 站点（默认 `http://localhost:3000`），也可以直接喂 URL 或内联 HTML。
