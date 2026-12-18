@@ -1,0 +1,52 @@
+name: E2E 渲染链路
+
+# 跑在本机 self-hosted runner 上：需要真实 Chrome 与 ffmpeg
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 0 * * *" # UTC 00:00 = 北京时间 08:00
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  render:
+    name: 内联 HTML 出片冒烟
+    runs-on: [self-hosted, windows, starlake]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 环境自检
+        shell: pwsh
+        run: |
+          node -v
+          where.exe ffmpeg
+          $chrome = @(
+            "C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $chrome) { throw "找不到 Chrome，渲染无法进行" }
+          "Chrome: $chrome"
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 编译
+        run: npm run build
+
+      - name: 渲染链路冒烟
+        run: node test/ci-smoke.mjs
+
+      - name: 上传失败截图与日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: |
+            renders/
+            *.log
+          if-no-files-found: ignore
+          retention-days: 3
