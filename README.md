@@ -177,17 +177,42 @@ Cursor 同一份 JSON 结构，写进 `%USERPROFILE%\.cursor\mcp.json` 的 `mcpS
 
 踩过的坑：PNG 帧比 JPEG 慢 4–5 倍（≈400 ms/帧）；多页面 / 多浏览器并行都不提速，反而更慢；`--disable-gpu` 和有头模式都更慢。所以默认单页面 + JPEG q90。
 
+## CI
+
+| 工作流 | 触发 | 跑在哪 | 内容 |
+| --- | --- | --- | --- |
+| `ci.yml` | push main / PR / 手动 | GitHub `ubuntu-latest` | `npm ci` → `npm run build`（tsc 严格模式类型检查）→ 入口冒烟 |
+| `e2e.yml` | 手动 / 每天 08:00（北京时间） | 本机 self-hosted（`STARLAKE`） | 环境自检（node/ffmpeg/Chrome）→ 构建 → `test/ci-smoke.mjs` 用内联 HTML 出 1 秒片并校验时长 |
+
+`test/ci-smoke.mjs` 不需要 Next.js 站点，只依赖 Chrome + ffmpeg，所以能放进自动化。
+
+本机 runner 位置与运维（Windows，无管理员权限）：
+
+```powershell
+# 已装：C:\actions-runner，标签 self-hosted,windows,starlake
+# 已注册计划任务 GitHubRunner-mcp-video，用户登录时自动拉起
+
+Get-ScheduledTask GitHubRunner-mcp-video        # 看状态
+Start-ScheduledTask GitHubRunner-mcp-video      # 启动
+Stop-Process -Name Runner.Listener -ErrorAction SilentlyContinue   # 停止
+gh api repos/dao-ai/mcp-video/actions/runners --jq '.runners[]|{name,status}'
+```
+
+要卸载 runner：`cd C:\actions-runner; .\config.cmd remove --token (gh api -X POST repos/dao-ai/mcp-video/actions/runners/remove-token --jq .token)`，再删计划任务。
+
 ## 目录
 
 ```
 mcp-video/
 ├── src/
 │   ├── index.ts     MCP 工具定义、任务队列
-│   ├── render.ts    逐帧采集 + ffmpeg 编码
+│   ├── render.ts    逐帧采集 + ffmpeg 编码 + 拼接
 │   └── env.ts       路径/浏览器探测
 ├── test/
-│   ├── e2e.mjs      stdio 全链路自测
+│   ├── e2e.mjs      stdio 全链路自测（需 Next.js 在跑）
+│   ├── ci-smoke.mjs CI 用冒烟（内联 HTML，不依赖站点）
 │   └── bench*.mjs   性能基准
+├── .github/workflows/  ci.yml、e2e.yml
 ├── renders/         成片输出
 └── dist/            编译产物（MCP 入口）
 ```
