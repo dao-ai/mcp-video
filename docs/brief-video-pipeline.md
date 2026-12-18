@@ -40,9 +40,12 @@
 
 ## 二·六、背景音乐
 
-- 音源：`assets/bgm/tech-news.m4a`（72s，AAC 44.1k 立体声）。原创生成、无版权风险，风格是克制的科技资讯垫音（低频铺底 + 轻脉冲 + 钢琴点缀，约 92 BPM，无旋律钩子），可直接循环。
+- 音源：`assets/bgm/tech-news.m4a`（72s，AAC 48k 立体声）。原创生成、无版权风险，风格是克制的科技资讯垫音（低频铺底 + 轻脉冲 + 钢琴点缀，约 92 BPM，无旋律钩子），可直接循环。原始生成版保留为 `tech-news-raw.m4a`。
+- **必须先压平动态**：生成出来的曲子是慢热结构——前 20s 只有 −32dB、到 44s 才爬到 −20dB，直接垫进去会「44 秒才听见音乐」。用 `dynaudnorm` 压平后再进混音：
+  `ffmpeg -i tech-news-raw.m4a -af "dynaudnorm=framelen=250:gausssize=9:peak=0.85:maxgain=8:targetrms=0.18:compress=2" -c:a aac -b:a 192k -ar 48000 tech-news.m4a`
+  压平后全程均值稳定在 −17dB ±2，各时间点起伏不超过 5dB。新曲入库前先跑一遍分段 `volumedetect`（0/5/10/…/68s），确认没有爬坡。
 - 混法：`encodeFrames` 用 `-stream_loop -1` 循环铺满，`aformat` 强制 48k/立体声后 `volume=0.25`，与人声 `amix=inputs=2:duration=first:normalize=0`，**混成一条音轨**，不做双轨。片头 1.5s 淡入；已知精确时长时（`trimSec`）末尾 2.5s 淡出。
-- 增益口径（实测校准，别照抄「−18dB」）：这条 BGM 源自身均值只有 −22.9dB（max −1.8），按 −18dB 线性衰减（0.12）后落到约 −41dB，等于听不见。默认取 `0.25`（−12dB），垫乐均值约 −35dB，比人声（均值 −23dB）低 12dB 左右——听得见但不抢话。要更明显用 `0.35`，要更含蓄用 `0.18`。
+- 增益口径（实测校准，别照抄「−18dB」）：压平后的 BGM 均值 −17dB，按默认 `0.25`（−12dB）垫进去落到约 −29dB，比人声（均值 −23dB）低 6–9dB；嫌吵降到 `0.18`，要更明显用 `0.35`。注意源文件换了增益就得重算——旧版未压平的曲子均值只有 −22.9dB，0.25 只到 −35dB，前段基本听不见。
 - 归一化关掉（`normalize=0`）是关键：开默认 normalize 时 amix 会自动把两路各降一半，人声会被 BGM 拖低 6dB。
 - 参数：CLI `--bgm <路径> --bgm-volume 0.25`；MCP `render_video` 的 `bgmPath` / `bgmVolume`；流水线脚本 `-NoBgm` 关掉、`-BgmVolume 0.25` 调节、`-BgmPath` 换曲。
 - 音量校验：`ffmpeg -i x.mp4 -af volumedetect -f null NUL`。带 BGM 后人声成片 mean 仍约 −23dB、max −5dB 左右（垫乐只抬高零点几 dB，说明确实压在下面且没削顶）。
