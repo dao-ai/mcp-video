@@ -6,6 +6,7 @@
   [switch]$NoVoice,
   [switch]$NoBgm,
   [switch]$NoPush,
+  [string]$TargetSec = '',
   [string]$BgmPath = '',
   [string]$BgmVolume = '0.25'
 )
@@ -104,7 +105,9 @@ try {
     $oldEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-      & $node 'scripts\narrate.mjs' --date $Date 1> $voiceJson 2> $voiceErr
+      $narrateArgs = @('scripts\narrate.mjs', '--date', $Date)
+      if ($TargetSec) { $narrateArgs += @('--target', $TargetSec) }
+      & $node @narrateArgs 1> $voiceJson 2> $voiceErr
       $voiceCode = $LASTEXITCODE
     } finally {
       $ErrorActionPreference = $oldEap
