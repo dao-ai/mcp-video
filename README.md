@@ -159,6 +159,8 @@ powershell -File scripts\render-brief.ps1              # 全链路（-Force 重�
 
 最后一步是推送：`scripts/push-brief.mjs` 用 `lark-cli` 发一条飞书视频消息（带封面），并把成片与封面归档到飞书云盘拿长期链接。默认发给本人，`BRIEF_PUSH_TO=oc_xxx` 换群，`-NoPush` 关掉。抖音没有接——本机开放 CLI 只有数据查询，没有发布接口。
 
+抖音/视频号这类没接口的平台走「发布包」：`scripts/publish-pack.mjs` 生成 `publish/<date>-douyin/`（成片、封面、≤30 字标题、含话题标签的简介、上传说明）并压成同名 zip，流水线默认就出。想发 1 分钟以内的抖音版，加 `-TargetSec 55`。
+
 ## 客户端配置
 
 项目根目录已有 `.mcp.json`（Claude Code 直接读）：

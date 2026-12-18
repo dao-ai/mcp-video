@@ -6,6 +6,7 @@
   [switch]$NoVoice,
   [switch]$NoBgm,
   [switch]$NoPush,
+  [switch]$NoPack,
   [string]$TargetSec = '',
   [string]$BgmPath = '',
   [string]$BgmVolume = '0.25'
@@ -257,6 +258,37 @@ try {
       }
     } catch {
       Write-Log ("推送异常，成片不受影响：" + $_.Exception.Message)
+    }
+  }
+
+  # 3.7 发布包：成片 + 封面 + 标题 + 简介 + 标签 + 上传清单（手动发抖音/视频号用）
+  if (-not $NoPack) {
+    try {
+      $packJson = Join-Path $LogDir 'brief-pack-last.json'
+      $packErr = Join-Path $LogDir 'brief-pack-last.err.log'
+      $packArgs = @('scripts\publish-pack.mjs', '--video', $result.output, '--date', $Date, '--zip')
+      if ($cover -and (Test-Path $cover)) { $packArgs += @('--cover', $cover) }
+      $oldEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      Push-Location $ProjectDir
+      try {
+        & $node @packArgs 1> $packJson 2> $packErr
+        $packCode = $LASTEXITCODE
+      } finally {
+        Pop-Location
+        $ErrorActionPreference = $oldEap
+      }
+      $pack = $null
+      try { $pack = Get-Content $packJson -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
+      if ($packCode -eq 0 -and $pack.ok) {
+        Write-Log ("发布包已生成：{0}" -f $pack.zip)
+        Add-Content -Path $LockFile -Value ("pack`t{0}" -f $pack.zip) -Encoding UTF8
+      } else {
+        $tail = if (Test-Path $packErr) { (Get-Content $packErr -Tail 3 -Encoding UTF8) -join ' | ' } else { '' }
+        Write-Log ("发布包生成失败（exit $packCode），不影响成片：$tail")
+      }
+    } catch {
+      Write-Log ("发布包异常，不影响成片：" + $_.Exception.Message)
     }
   }
 

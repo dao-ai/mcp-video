@@ -70,6 +70,19 @@
 - 失败不影响成片：`push-brief.mjs` 返回结构化 JSON（`message.error` / `archive.*.error`），PS 侧只记日志。`-NoPush` 关掉，`--no-message` 只归档，`--no-archive` 只发消息。
 - 抖音：没有走这条路。抖音发布得走开放平台的应用授权 + 上传权限，本机装的开放 CLI 只做数据查询（作品列表、文本、收藏），没有发布接口，硬做要另建应用审核，先不碰。
 
+## 二·九、发布包（手动发抖音/视频号）
+
+- 脚本：`scripts/publish-pack.mjs`，产出 `publish/<date>-<platform>/` 一个文件夹 + 同名 zip：
+  - `video.mp4`（成片）、`cover.png`（竖版封面）
+  - `title.txt`（**≤30 字**，超长按第一个逗号截断，抖音标题框限制）
+  - `desc.txt`（结论句 → 5 条清单 → 一句判断 → 固定口播 CTA → 8 个以内话题标签）
+  - `发布说明.md`（上传步骤、注意点、文案预览）
+- 标题/标签怎么来的：标题取 `brief.title`；标签 = 固定 4 个（`AI`/`人工智能`/`科技资讯`/`机枢漫笔`）+ 当天标题和清单里命中的实体（英伟达、GPU、存储芯片、通义、具身智能等，表在脚本 `ENTITY_TAGS`），去重后取前 8 个。
+- 流水线里默认生成：`render-brief.ps1` 出片后自动跑 `--zip`，包路径写进锁文件 `pack` 行；`-NoPack` 关掉。
+- 两个坑：
+  - **封面必须跟着当前时长重新出**：`--target 55` 那版如果沿用 70 秒的封面，图上会写「70 秒听完」，和视频对不上。流水线里封面本来就出在同一轮，天然一致；手动打包时注意别拿旧图。
+  - PowerShell 不会给原生命令展开通配符，`--cover renders\x-cover-*.png` 会原样传进去导致封面静默丢失。现在封面缺失会打 `⚠` 警告，不再静默跳过。
+
 ## 三、页面与画面
 
 - `E:\ai\nextjs\src\app\render\brief\page.tsx`：服务端组件，`await connection()` 后每次请求现读 `data/brief-latest.json`（Next 16 开了 `cacheComponents`，不能用 `export const dynamic`，动态边界必须走 Suspense + connection）。
