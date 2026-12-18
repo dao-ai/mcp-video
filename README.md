@@ -157,6 +157,8 @@ powershell -File scripts\render-brief.ps1              # 全链路（-Force 重�
 
 出片后还会自动截一张竖版封面（`/render/cover` 静态页，1080x1920），单独出：`node dist\index.js still --page /render/cover --size vertical --name brief-cover`。
 
+最后一步是推送：`scripts/push-brief.mjs` 用 `lark-cli` 发一条飞书视频消息（带封面），并把成片与封面归档到飞书云盘拿长期链接。默认发给本人，`BRIEF_PUSH_TO=oc_xxx` 换群，`-NoPush` 关掉。抖音没有接——本机开放 CLI 只有数据查询，没有发布接口。
+
 ## 客户端配置
 
 项目根目录已有 `.mcp.json`（Claude Code 直接读）：

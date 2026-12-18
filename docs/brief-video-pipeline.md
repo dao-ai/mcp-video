@@ -58,6 +58,17 @@
 - 出图：`node dist/index.js still --page /render/cover --size vertical --name brief-<date>-cover`，1 次截图约 2 秒。
 - 已接进流水线：`render-brief.ps1` 出片后自动出封面，写进同一个锁文件（第二行 `cover<TAB>路径`）；封面失败只记日志，不影响成片。
 
+## 二·八、推送（飞书）
+
+- 脚本：`scripts/push-brief.mjs`，出片后自动跑，两件事一起做：
+  1. **发消息**：`lark-cli im +messages-send --video <成片> --video-cover <封面>`，直接在你的飞书里出现一条可播放的视频消息（不是链接）。默认发给本人（`ou_490ab92fa6b44944790712e859761345`，大鼻子），带 `--idempotency-key brief-<date>` 防重复；要发群用 `--to oc_xxx` 或环境变量 `BRIEF_PUSH_TO`。
+  2. **归档**：`lark-cli drive +upload` 把成片和封面传进飞书云盘根目录，拿到长期链接写进锁文件（`push<TAB>url`），方便以后回看和转发。
+- 两个坑：
+  - `lark-cli` 只接受 **cwd 相对路径**（绝对路径和 `..` 会被判 unsafe），所以脚本 `spawnSync` 时 `cwd` 设成文件所在目录，只传文件名。
+  - 它往外打进度行（`uploading video: ...`）再打 JSON，解析要取第一 `{` 到最后 `}` 之间的内容。
+- 失败不影响成片：`push-brief.mjs` 返回结构化 JSON（`message.error` / `archive.*.error`），PS 侧只记日志。`-NoPush` 关掉，`--no-message` 只归档，`--no-archive` 只发消息。
+- 抖音：没有走这条路。抖音发布得走开放平台的应用授权 + 上传权限，本机装的开放 CLI 只做数据查询（作品列表、文本、收藏），没有发布接口，硬做要另建应用审核，先不碰。
+
 ## 三、页面与画面
 
 - `E:\ai\nextjs\src\app\render\brief\page.tsx`：服务端组件，`await connection()` 后每次请求现读 `data/brief-latest.json`（Next 16 开了 `cacheComponents`，不能用 `export const dynamic`，动态边界必须走 Suspense + connection）。
@@ -116,6 +127,6 @@ powershell ... -File ...\render-brief.ps1 -BgmVolume 0.18            # 调 BGM �
 ## 七、下一步可选项
 
 1. ~~**配乐**：再来一条 BGM 轨，`amix` 压到 −18dB 垫底~~ 已完成，见「二·六」。换曲直接替换 `assets/bgm/tech-news.m4a`，或给 `render-brief.ps1` 加 `-BgmPath`。
-2. **投放**：成片目前落在 `renders/`；要自动推飞书/公众号/抖音，需要另加发布环节（飞书消息必须含「热点」关键词，且不要和晨报双卡混发）。
+2. ~~**投放**：成片目前落在 `renders/`；要自动推飞书/公众号/抖音，需要另加发布环节~~ 飞书已完成（见「二·八」：视频消息 + 云盘归档）；公众号和抖音仍需各自的发布授权，暂不做。
 3. ~~**封面**：`still --page /render/cover --size vertical` 出竖版封面~~ 已完成，见「二·七」，并已接进流水线自动出图。
 4. **字数/语速自适应**：条目多或稿子长时，按目标时长反算语速（当前固定 `+10%`，70s 片子对抖音偏长，想压到 55s 左右可试 `+20%`）。

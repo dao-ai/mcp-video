@@ -5,6 +5,7 @@
   [switch]$KeepServer,
   [switch]$NoVoice,
   [switch]$NoBgm,
+  [switch]$NoPush,
   [string]$BgmPath = '',
   [string]$BgmVolume = '0.25'
 )
@@ -221,6 +222,39 @@ try {
     }
   } catch {
     Write-Log ("封面生成异常，成片不受影响：" + $_.Exception.Message)
+  }
+
+  # 3.6 推送：飞书视频消息 + 云盘归档（失败只记日志，成片和锁已写好）
+  if (-not $NoPush) {
+    try {
+      $pushJson = Join-Path $LogDir 'brief-push-last.json'
+      $pushErr = Join-Path $LogDir 'brief-push-last.err.log'
+      $pushArgs = @('scripts\push-brief.mjs', '--video', $result.output, '--date', $Date)
+      if ($cover -and (Test-Path $cover)) { $pushArgs += @('--cover', $cover) }
+      $oldEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      Push-Location $ProjectDir
+      try {
+        & $node @pushArgs 1> $pushJson 2> $pushErr
+        $pushCode = $LASTEXITCODE
+      } finally {
+        Pop-Location
+        $ErrorActionPreference = $oldEap
+      }
+      $push = $null
+      try { $push = Get-Content $pushJson -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
+      if ($pushCode -eq 0 -and $push.ok) {
+        Write-Log ("已推送飞书：{0}（消息 {1}）" -f $push.message.chatId, $push.message.messageId)
+        if ($push.archive.video.url) { Write-Log ("云盘链接（成片）：" + $push.archive.video.url) }
+        if ($push.archive.cover.url) { Write-Log ("云盘链接（封面）：" + $push.archive.cover.url) }
+        if ($push.archive.video.url) { Add-Content -Path $LockFile -Value ("push`t{0}" -f $push.archive.video.url) -Encoding UTF8 }
+      } else {
+        $why = if ($push -and $push.message.error) { $push.message.error } elseif (Test-Path $pushErr) { (Get-Content $pushErr -Tail 3 -Encoding UTF8) -join ' | ' } else { "exit $pushCode" }
+        Write-Log ("推送失败，成片不受影响：$why")
+      }
+    } catch {
+      Write-Log ("推送异常，成片不受影响：" + $_.Exception.Message)
+    }
   }
 
   if ($serverStarted -and (-not $KeepServer)) {
