@@ -235,6 +235,29 @@ export async function captureStill(
   }
 }
 
+/**
+ * 读页面自己声明的成片时长（`window.__meta.durationSec` 或 `window.__durationSec`）。
+ * 供命令行在 --duration auto 时使用，让页面成为时长的唯一真相。
+ */
+export async function probePageDuration(
+  opts: Pick<CaptureOptions, "url" | "width" | "height" | "waitSelector" | "readyTimeoutMs" | "hideSelectors">,
+): Promise<number | undefined> {
+  const browser = await launchBrowser();
+  try {
+    const page = await preparePage(browser, opts);
+    const value = await page.evaluate(() => {
+      const w = window as unknown as {
+        __meta?: { durationSec?: number };
+        __durationSec?: number;
+      };
+      return w.__meta?.durationSec ?? w.__durationSec;
+    });
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+  } finally {
+    await browser.close().catch(() => undefined);
+  }
+}
+
 function run(cmd: string, args: string[]): Promise<{ code: number; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { windowsHide: true });

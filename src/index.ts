@@ -10,6 +10,7 @@ import {
   concatSegments,
   encodeFrames,
   muxAudio,
+  probePageDuration,
   probeVideo,
   type CaptureOptions,
 } from "./render.js";
@@ -132,6 +133,147 @@ function jobSummary(job: RenderJob): string {
   }
   if (job.status === "error") lines.push(job.error ?? "未知错误");
   return lines.join("\n");
+}
+
+/* ------------------------------ 命令行入口 ------------------------------ */
+/* 计划任务/脚本没有 MCP 客户端，需要一条一次性的出片命令：
+   node dist/index.js render --page /render/brief --duration auto --name brief */
+
+interface CliArgs {
+  [key: string]: string | boolean;
+}
+
+function parseCliArgs(argv: string[]): CliArgs {
+  const out: CliArgs = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (!token.startsWith("--")) continue;
+    const key = token.slice(2);
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith("--")) {
+      out[key] = true;
+    } else {
+      out[key] = next;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+async function runCli(command: "render" | "still", argv: string[]): Promise<number> {
+  const flags = parseCliArgs(argv);
+  const asString = (k: string) => (typeof flags[k] === "string" ? (flags[k] as string) : undefined);
+  const asNumber = (k: string) => {
+    const v = asString(k);
+    if (v === undefined) return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
+  const page = asString("page") ?? asString("url");
+  if (!page) {
+    console.error("❌ 缺少 --page（Next.js 路由如 /render/brief，或完整 URL）");
+    return 2;
+  }
+
+  const size = (asString("size") ?? "vertical") as SizePreset;
+  if (!(size in SIZE_PRESETS)) {
+    console.error(`❌ 未知尺寸预设 ${size}，可选 ${Object.keys(SIZE_PRESETS).join(" / ")}`);
+    return 2;
+  }
+  const { width, height } = resolveViewport(size, asNumber("width"), asNumber("height"));
+  const fps = Math.round(asNumber("fps") ?? 30);
+  const name = asString("name") ?? "video";
+  const waitSelector = asString("wait-selector");
+  const outDir = asString("out-dir");
+  const outputDir = outDir ? path.resolve(outDir) : resolveOutputDir();
+  await fs.mkdir(outputDir, { recursive: true });
+
+  const base = resolveBaseUrl();
+  const url = /^https?:\/\//i.test(page) || page.startsWith("file:")
+    ? page
+    : `${base}${page.startsWith("/") ? page : `/${page}`}`;
+
+  if (command === "still") {
+    const target = path.join(outputDir, `${slugify(name)}-${Date.now()}.png`);
+    await captureStill(
+      { url, width, height, outPath: target, waitSelector, hideSelectors: [".nextjs-badge"] },
+      asNumber("at") ?? 0,
+    );
+    console.log(JSON.stringify({ ok: true, output: target, width, height }, null, 2));
+    return 0;
+  }
+
+  const durationFlag = asString("duration") ?? "6";
+  let durationSec: number;
+  if (durationFlag === "auto") {
+    const probed = await probePageDuration({ url, width, height, waitSelector });
+    if (!probed) {
+      console.error("❌ --duration auto 失败：页面没有声明 window.__meta.durationSec");
+      return 3;
+    }
+    durationSec = probed;
+  } else {
+    durationSec = Number(durationFlag);
+    if (!Number.isFinite(durationSec) || durationSec <= 0) {
+      console.error(`❌ --duration 取值不合法：${durationFlag}`);
+      return 2;
+    }
+  }
+
+  const stamp = Date.now();
+  const outputPath = path.join(outputDir, `${slugify(name)}-${stamp}.mp4`);
+  const framesDir = path.join(resolveWorkDir(), `cli-${stamp}`);
+  const startedAt = Date.now();
+
+  const result = await captureFrames({
+    url,
+    width,
+    height,
+    durationSec,
+    fps,
+    framesDir,
+    waitSelector,
+    workers: Math.round(asNumber("workers") ?? 1),
+    onProgress: (done, total) => {
+      if (done % Math.max(1, Math.round(total / 10)) !== 0 && done !== total) return;
+      console.error(`  采集 ${done}/${total} 帧`);
+    },
+  });
+
+  await encodeFrames({
+    framesDir,
+    ext: result.ext,
+    fps,
+    outputPath,
+    crf: asNumber("crf"),
+    audioPath: asString("audio"),
+    audioVolume: asNumber("volume"),
+  });
+
+  const info = await probeVideo(outputPath);
+  const elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
+  if (!flags["keep-frames"]) await fs.rm(framesDir, { recursive: true, force: true });
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        output: outputPath,
+        url,
+        width,
+        height,
+        fps,
+        durationSec,
+        frames: result.frames,
+        sizeBytes: info.sizeBytes,
+        elapsedSec,
+      },
+      null,
+      2,
+    ),
+  );
+  return 0;
 }
 
 /* -------------------------------- MCP 服务 -------------------------------- */
@@ -815,6 +957,11 @@ server.registerResource(
 );
 
 async function main() {
+  const sub = process.argv[2];
+  if (sub === "render" || sub === "still") {
+    process.exitCode = await runCli(sub, process.argv.slice(3));
+    return;
+  }
   if (process.argv.includes("--version") || process.argv.includes("-v")) {
     process.stdout.write(`${VERSION}\n`);
     return;
@@ -824,7 +971,12 @@ async function main() {
       [
         "nextjs-video-mcp —— 把 Next.js 页面渲染成 MP4 的 MCP 服务",
         "",
-        "用法：node dist/index.js        （stdio 传输，供 Claude Code / Cursor 调用）",
+        "用法：",
+        "  node dist/index.js                （stdio 传输，供 Claude Code / Cursor 调用）",
+        "  node dist/index.js render --page /render/demo --duration auto --name demo",
+        "  node dist/index.js still  --page /render/demo --at 2 --name cover",
+        "",
+        "命令行的 render 参数：--page --duration(秒或 auto) --fps --size --name --out-dir --crf --audio --volume --wait-selector --workers --keep-frames",
         "",
         "环境变量：",
         "  VIDEO_MCP_BASE_URL    Next.js 服务地址，默认 http://localhost:3000",

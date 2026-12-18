@@ -132,6 +132,28 @@ npm run e2e
 
 成片默认在 `E:\ai\mcp-video\renders\`。
 
+## 命令行出片（给计划任务用）
+
+MCP 是 stdio 服务，计划任务没有 MCP 客户端。所以同一份代码留了一条一次性命令：
+
+```powershell
+node dist/index.js render --page /render/brief --duration auto --fps 30 --size vertical --name brief-2026-12-18
+node dist/index.js still  --page /render/brief --at 1.5 --name cover     # 出竖版封面图
+```
+
+`--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --name --out-dir --crf --audio --volume --wait-selector --workers --keep-frames`。
+
+## 案例：机枢日报 → 竖版晨报视频
+
+`scripts/brief-json.mjs` 把公众号日报 md 解析成镜头数据，`src/app/render/brief/` 是配套场景页，`scripts/render-brief.ps1` 串起「解析 → 起 dev server → 出片 → 写锁 → 记日志」，已注册为每日 10:30 的 Windows 计划任务 `McpVideo-BriefVideo`。
+
+```powershell
+node scripts/brief-json.mjs --date 2026-12-18          # 只解析
+powershell -File scripts\render-brief.ps1              # 全链路（-Force 重出 / -DryRun 只解析）
+```
+
+实测 5 条要闻出 37.6s 成片（1080x1920、30fps、4.6MB），采集 1128 帧约 110ms/帧，全流程 162s，零 API 成本。设计取舍、镜头节奏、失败处理见 [docs/brief-video-pipeline.md](docs/brief-video-pipeline.md)。
+
 ## 客户端配置
 
 项目根目录已有 `.mcp.json`（Claude Code 直接读）：

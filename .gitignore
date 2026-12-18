@@ -7,6 +7,10 @@
 # 出片结果（体积大、可复现）
 /renders
 
+# 运行时产物：日报解析出的镜头数据、日志、去重锁
+/data
+/logs
+
 # 系统与编辑器
 .DS_Store
 Thumbs.db

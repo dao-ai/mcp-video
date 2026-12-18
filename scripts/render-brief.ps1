@@ -1,0 +1,161 @@
+﻿param(
+  [string]$Date = (Get-Date -Format 'yyyy-MM-dd'),
+  [switch]$Force,
+  [switch]$DryRun,
+  [switch]$KeepServer
+)
+
+# 每日「机枢日报」→ 竖版视频：解析 md → 渲染页面 → ffmpeg 出片
+# 用法： powershell -ExecutionPolicy Bypass -File E:\ai\mcp-video\scripts\render-brief.ps1
+# 退出码：0 成功或已出过片；3 缺日报；4 渲染失败；5 依赖缺失
+
+$ErrorActionPreference = 'Stop'
+$ProjectDir = 'E:\ai\mcp-video'
+$NextDir = 'E:\ai\nextjs'
+$OutputDir = Join-Path $ProjectDir 'renders'
+$LogDir = Join-Path $ProjectDir 'logs'
+$LogFile = Join-Path $LogDir ("brief-video-{0}.log" -f (Get-Date -Format 'yyyyMMdd'))
+$LockFile = Join-Path $LogDir (".brief-video-{0}.done" -f $Date)
+$MdPath = "E:\ai\ainews\公众号\$Date-机枢日报.md"
+$BaseUrl = 'http://localhost:3000'
+$PagePath = '/render/brief'
+
+New-Item -ItemType Directory -Force -Path $LogDir, $OutputDir | Out-Null
+$Utf8 = New-Object System.Text.UTF8Encoding($false)
+
+function Write-Log([string]$Message) {
+  $line = "[{0}] {1}`r`n" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+  [IO.File]::AppendAllText($LogFile, $line, $Utf8)
+  Write-Output $Message
+}
+
+function Find-Node {
+  # 先认真装路径：交互 shell 里的 node 可能是豆包沙箱运行时，服务账户/计划任务下拿不到
+  foreach ($p in @('E:\Program Files\nodejs\node.exe', 'C:\Program Files\nodejs\node.exe', "$env:LOCALAPPDATA\nvm\nodejs\node.exe")) {
+    if (Test-Path $p) { return $p }
+  }
+  $cmd = Get-Command node -ErrorAction SilentlyContinue
+  if ($cmd -and ($cmd.Source -notlike '*sandbox_runtime*')) { return $cmd.Source }
+  return $null
+}
+
+function Test-Server {
+  try {
+    $r = Invoke-WebRequest -Uri "$BaseUrl$PagePath" -TimeoutSec 45 -UseBasicParsing
+    return ($r.StatusCode -eq 200)
+  } catch {
+    return $false
+  }
+}
+
+try {
+  Write-Log "=== 晨报视频开始 · 日期 $Date ==="
+
+  if ((Test-Path $LockFile) -and (-not $Force)) {
+    Write-Log "今日已出片（$LockFile），跳过。需要重出加 -Force"
+    exit 0
+  }
+  if (-not (Test-Path $MdPath)) {
+    Write-Log "缺日报：$MdPath，等生成后再跑"
+    exit 3
+  }
+
+  $node = Find-Node
+  if (-not $node) { Write-Log "找不到 node.exe"; exit 5 }
+  $npm = Join-Path (Split-Path $node) 'npm.cmd'
+
+  $env:VIDEO_MCP_BASE_URL = $BaseUrl
+  $env:VIDEO_MCP_OUTPUT_DIR = $OutputDir
+  $env:BRIEF_JSON = Join-Path $ProjectDir 'data\brief-latest.json'
+
+  # 1. 解析日报
+  Push-Location $ProjectDir
+  $oldEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'   # 原生命令往 stderr 写进度时，Stop 会把每一行当成异常
+  try {
+    $json = & $node 'scripts\brief-json.mjs' --date $Date 2>&1 | Out-String
+    $code = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $oldEap
+    Pop-Location
+  }
+  if ($code -ne 0) {
+    Write-Log "解析日报失败（exit $code）：$json"
+    exit 4
+  }
+  Write-Log ("解析完成：" + ($json -replace '\s+', ' ').Trim())
+
+  if ($DryRun) {
+    Write-Log 'DryRun：数据已生成，跳过渲染'
+    exit 0
+  }
+
+  # 2. 确保 Next.js 服务在跑
+  $serverStarted = $false
+  if (-not (Test-Server)) {
+    Write-Log "Next.js 未响应，启动 dev server（$NextDir）"
+    $devOut = Join-Path $LogDir 'next-dev.log'
+    $devErr = Join-Path $LogDir 'next-dev.err.log'
+    $proc = Start-Process -FilePath $npm -ArgumentList 'run', 'dev' -WorkingDirectory $NextDir -WindowStyle Hidden -PassThru -RedirectStandardOutput $devOut -RedirectStandardError $devErr
+    $serverStarted = $true
+    $ready = $false
+    for ($i = 0; $i -lt 30; $i++) {
+      Start-Sleep -Seconds 5
+      if (Test-Server) { $ready = $true; break }
+    }
+    if (-not $ready) {
+      Write-Log 'dev server 120 秒内没起来，退出（见 logs\next-dev.err.log）'
+      exit 4
+    }
+    Write-Log "dev server 就绪（PID $($proc.Id)）"
+  } else {
+    Write-Log 'dev server 已在运行，直接复用'
+  }
+
+  # 3. 出片（stdout 拿 JSON 回执，stderr 落文件）
+  $jsonOut = Join-Path $LogDir 'brief-render-last.json'
+  $errOut = Join-Path $LogDir 'brief-render-last.err.log'
+  Push-Location $ProjectDir
+  $oldEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & $node 'dist\index.js' 'render' '--page' $PagePath '--duration' 'auto' '--fps' '30' '--size' 'vertical' '--name' "brief-$Date" '--out-dir' $OutputDir 1> $jsonOut 2> $errOut
+    $code = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $oldEap
+    Pop-Location
+  }
+  $renderOut = if (Test-Path $jsonOut) { Get-Content $jsonOut -Raw -Encoding UTF8 } else { '' }
+  Write-Log "渲染退出码 $code"
+  if ($code -ne 0) {
+    $tail = if (Test-Path $errOut) { (Get-Content $errOut -Tail 5 -Encoding UTF8) -join ' | ' } else { '' }
+    Write-Log "渲染失败：$tail"
+    exit 4
+  }
+
+  $result = $null
+  try { $result = $renderOut | ConvertFrom-Json } catch { }
+  if (-not $result -or -not $result.output) {
+    Write-Log "渲染回执无法解析：$renderOut"
+    exit 4
+  }
+  if (-not (Test-Path $result.output)) {
+    Write-Log "回执里有路径但文件不存在：$($result.output)"
+    exit 4
+  }
+
+  $sizeMB = [math]::Round((Get-Item $result.output).Length / 1MB, 2)
+  Set-Content -Path $LockFile -Value ("{0}`t{1}" -f $Date, $result.output) -Encoding UTF8
+  Write-Log ("出片完成：{0} · {1} MB · {2} 帧 · 耗时 {3}s" -f $result.output, $sizeMB, $result.frames, $result.elapsedSec)
+
+  if ($serverStarted -and (-not $KeepServer)) {
+    Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
+      Where-Object { $_.CommandLine -like "*$NextDir*" } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Write-Log '已停掉本次拉起的 dev server'
+  }
+  exit 0
+} catch {
+  Write-Log ("异常：" + $_.Exception.Message)
+  exit 4
+}
