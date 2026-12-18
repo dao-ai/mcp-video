@@ -1,0 +1,198 @@
+# nextjs-video-mcp
+
+把 **Next.js 页面当画布出视频** 的 MCP 服务。智能体（Claude Code / Cursor / 任何支持 MCP 的客户端）调用工具，服务用真实 Chrome 逐帧定位动画并截图，再用 ffmpeg 编码成 H.264 MP4。
+
+独立项目，不绑定某个仓库：渲染目标是任意跑得起来的 Next.js 站点（默认 `http://localhost:3000`），也可以直接喂 URL 或内联 HTML。
+
+不是录屏：每一帧都把页面时钟拨到确定时刻再截图，所以**不卡、不掉帧、可复现**，同一份页面渲染两次结果完全一致。
+
+## 工作原理
+
+```
+智能体 → MCP 工具(render_video) → Playwright 驱动本机 Chrome
+                                     ├─ 定位动画：window.__seek(tMs) / CSS 动画 / <video>
+                                     ├─ 逐帧 JPEG 截图（帧号 000001.jpg …）
+                                     └─ ffmpeg 编码 → H.264 MP4（可混音轨）
+```
+
+## 工具
+
+| 工具 | 作用 |
+| --- | --- |
+| `check_dev_server` | 出片前确认 Next.js 服务在跑，返回状态与建议 |
+| `render_still` | 截某一时刻的单帧 PNG，用来跟用户确认构图 |
+| `render_video` | 渲染成片。长视频先返回 `jobId`，避免客户端超时 |
+| `render_storyboard` | 分镜批量：多段渲染 + 自动拼接成一条长片 |
+| `get_render` | 按 `jobId` 查进度 / 取成片 |
+| `list_renders` | 列出输出目录里的成片与静帧 |
+
+### 分镜批量 `render_storyboard`
+
+两种用法：
+
+```jsonc
+// ① 同一个页面续切：只给全局 page，各段只给时长，第 N 段自动从累计时长处接着渲
+{
+  "page": "/render/demo",
+  "segments": [{ "durationSec": 10, "note": "开场" }, { "durationSec": 10 }, { "durationSec": 10 }]
+}
+
+// ② 多页拼装：每段各自给 page 或 html
+{
+  "segments": [
+    { "page": "/render/title", "durationSec": 3, "audioPath": "E:\\audio\\a.mp3" },
+    { "page": "/render/body", "durationSec": 8 },
+    { "html": "<div style='...'>尾板</div>", "durationSec": 2 }
+  ]
+}
+```
+
+- 任一段带 `audioPath` 时，其余段自动补**等长静音**，保证拼接后音轨一致
+- 各段统一重编码为 **48 kHz / 立体声 AAC**，避免采样率不一致导致拼接时长漂移（踩过：44.1k 与 48k 混拼，4 秒片变 4.38 秒）
+- 拼接优先 `-c copy` 无损，失败自动回退重编码
+- 各段视频参数必须一致（同分辨率、同帧率、同编码），工具内部已统一
+
+`render_video` 主要参数：
+
+- `page` / `html`：二选一。`page` 可传 `/render/demo` 这样的路由，也可传完整 URL 或 `file://`
+- `size`：`vertical`(1080×1920) / `square`(1080×1080) / `landscape`(1920×1080) / `portrait`(1080×1350)，也可用 `width`+`height` 自定义
+- `durationSec`（默认 6）、`fps`（默认 30）、`startOffsetSec`（从动画第几秒开拍）
+- `audioPath` + `audioVolume`：混入音轨
+- `crf`（默认 18，越小越清晰）、`workers`（默认 1，本机实测并行反而慢）
+- `waitSelector` / `hideSelectors`：等元素就绪 / 隐藏元素
+- `waitSec`（默认 40）：同步等待上限，超时先返回 `jobId`
+- `keepFrames`：保留中间帧便于排查
+
+## 场景页面的写法
+
+页面放在 `src/app/render/<场景>/page.tsx`，必须是客户端组件，并暴露一个全局时钟：
+
+```tsx
+"use client";
+import { useEffect, useState } from "react";
+
+const DURATION_MS = 6000;
+
+export default function Page() {
+  const [t, setT] = useState(0);
+
+  useEffect(() => {
+    let playing = true;
+    let raf = 0;
+    const started = performance.now();
+
+    // 关键：MCP 通过这个函数把动画拨到任意时刻
+    (window as any).__seek = (ms: number) => {
+      playing = false;
+      cancelAnimationFrame(raf);
+      setT(ms);
+    };
+
+    // 浏览器里直接打开时自动播放，方便预览
+    const loop = (now: number) => {
+      if (!playing) return;
+      setT((now - started) % DURATION_MS);
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => { playing = false; cancelAnimationFrame(raf); };
+  }, []);
+
+  const p = t / DURATION_MS;
+  return <div style={{ opacity: p, transform: `translateY(${(1 - p) * 40}px)` }}>画面内容</div>;
+}
+```
+
+三条硬规矩：
+
+1. **所有画面状态都由 `t` 纯函数推导**，不要用 `setTimeout` / `Date.now()` / `Math.random()` 驱动视觉。
+2. 随机值用固定种子哈希，保证每次渲染一致。
+3. 页面不定义 `__seek` 也能出片，服务会自动定位 CSS 动画与 `<video>` 时间轴，但可控性差。
+
+参考实现：`src/app/render/demo/page.tsx`。
+
+## 快速开始
+
+```powershell
+# 1. 编译 MCP 服务（改过 src 后都要重新 build）
+cd E:\ai\mcp-video
+npm install
+npm run build
+
+# 2. 另一个终端起 Next.js
+cd E:\ai\nextjs
+npm run dev
+
+# 3. 自测（真起一个 MCP 客户端，跑通全链路）
+cd E:\ai\mcp-video
+npm run e2e
+```
+
+成片默认在 `E:\ai\mcp-video\renders\`。
+
+## 客户端配置
+
+项目根目录已有 `.mcp.json`（Claude Code 直接读）：
+
+```json
+{
+  "mcpServers": {
+    "nextjs-video": {
+      "command": "node",
+      "args": ["E:\\ai\\mcp-video\\dist\\index.js"],
+      "env": {
+        "VIDEO_MCP_BASE_URL": "http://localhost:3000",
+        "VIDEO_MCP_OUTPUT_DIR": "E:\\ai\\mcp-video\\renders"
+      }
+    }
+  }
+}
+```
+
+Cursor 同一份 JSON 结构，写进 `%USERPROFILE%\.cursor\mcp.json` 的 `mcpServers` 里即可（已在本机配好）。
+
+长视频记得给客户端留足超时，例如 Claude Code：`$env:MCP_TIMEOUT=120000`。服务端另有 `waitSec` 兜底，超时会先返回 `jobId`。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `VIDEO_MCP_BASE_URL` | `http://localhost:3000` | Next.js 服务地址 |
+| `VIDEO_MCP_OUTPUT_DIR` | `./renders` | 成片输出目录 |
+| `VIDEO_MCP_WORK_DIR` | 系统临时目录 | 帧序列临时目录 |
+| `CHROME_PATH` | 自动探测 Chrome/Edge | 浏览器可执行文件 |
+| `FFMPEG_PATH` | `ffmpeg` | ffmpeg 可执行文件 |
+
+## 实测性能（1080×1920，本机）
+
+| 环节 | 速度 |
+| --- | --- |
+| 单帧采集（JPEG q90，含定位+合成） | ≈130–160 ms |
+| 逐帧编码（libx264 crf18 preset medium） | ≈45 ms/帧 |
+
+- 6 秒 / 30fps（180 帧）：采集约 28 s，编码约 8 s
+- 30 秒 / 30fps：约 3 分钟，建议走 `get_render` 轮询
+
+踩过的坑：PNG 帧比 JPEG 慢 4–5 倍（≈400 ms/帧）；多页面 / 多浏览器并行都不提速，反而更慢；`--disable-gpu` 和有头模式都更慢。所以默认单页面 + JPEG q90。
+
+## 目录
+
+```
+mcp-video/
+├── src/
+│   ├── index.ts     MCP 工具定义、任务队列
+│   ├── render.ts    逐帧采集 + ffmpeg 编码
+│   └── env.ts       路径/浏览器探测
+├── test/
+│   ├── e2e.mjs      stdio 全链路自测
+│   └── bench*.mjs   性能基准
+├── renders/         成片输出
+└── dist/            编译产物（MCP 入口）
+```
+
+## 限制
+
+- 依赖本机 Chrome 与 ffmpeg；服务端必须能访问 Next.js（本地 stdio，不对外暴露端口）
+- 逐帧截图跑的是整机 CPU，边渲染边做重活会拖慢并影响每帧耗时
+- 页面里的 `position: fixed` 元素不会滚动，需要滚动动画时自己用 `transform` 模拟
+- 音频只做整轨混入，不做逐帧对齐

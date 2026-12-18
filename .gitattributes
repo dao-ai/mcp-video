@@ -1,0 +1,10 @@
+* text=auto
+
+*.ts   text eol=lf
+*.mjs  text eol=lf
+*.md   text eol=lf
+*.json text eol=lf
+
+*.mp3  binary
+*.mp4  binary
+*.png  binary

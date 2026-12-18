@@ -1,0 +1,17 @@
+# 依赖
+/node_modules
+
+# 编译产物
+/dist
+
+# 出片结果（体积大、可复现）
+/renders
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+*.log
+
+# 环境变量（密钥不进仓库）
+.env
+.env.*

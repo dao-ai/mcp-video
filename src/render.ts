@@ -1,0 +1,419 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { chromium, type Browser, type Page } from "playwright-core";
+import { resolveBrowserPath, resolveFfmpegPath } from "./env.js";
+
+export type FrameFormat = "jpeg" | "png";
+
+export interface CaptureOptions {
+  /** 目标页面地址（http 或 file://） */
+  url: string;
+  width: number;
+  height: number;
+  durationSec: number;
+  fps: number;
+  /** 帧图片输出目录（会被清空重建） */
+  framesDir: string;
+  /** 帧图片格式，jpeg 比 png 快 5 倍左右 */
+  frameFormat?: FrameFormat;
+  /** jpeg 质量 80-100，默认 96 */
+  jpegQuality?: number;
+  /** 并行采集页面数 1-4，默认 1（本机实测多页并行反而更慢） */
+  workers?: number;
+  /** 等待这个选择器出现后再开拍 */
+  waitSelector?: string;
+  /** 页面加载与首帧就绪的超时时间 */
+  readyTimeoutMs?: number;
+  /** 以下选择器在开拍前隐藏（默认隐藏 Next.js 开发浮标） */
+  hideSelectors?: string[];
+  /** 起始时间偏移，便于从动画中段开拍 */
+  startOffsetSec?: number;
+  onProgress?: (done: number, total: number) => void;
+}
+
+export interface CaptureResult {
+  frames: number;
+  ext: "jpg" | "png";
+}
+
+export interface EncodeOptions {
+  framesDir: string;
+  ext: "jpg" | "png";
+  fps: number;
+  outputPath: string;
+  crf?: number;
+  audioPath?: string;
+  audioVolume?: number;
+  /** 没有音轨但需要统一音频流时，补一条等长静音（分段拼接时用） */
+  silenceSec?: number;
+  /** 强制截到精确时长，避免 AAC 帧填充导致分段时长累积漂移 */
+  trimSec?: number;
+}
+
+/** 注入到页面里的"时钟控制"：把所有动画/视频定位到任意时刻，实现逐帧可复现 */
+const SEEK_HOOK = () => {
+  const w = window as unknown as {
+    __seek?: (tMs: number) => void;
+    __mcpSeek?: (tMs: number) => void;
+  };
+  w.__mcpSeek = (tMs: number) => {
+    if (typeof w.__seek === "function") {
+      try {
+        w.__seek(tMs);
+      } catch (err) {
+        console.warn("[mcp-video] __seek 抛出异常", err);
+      }
+    }
+    const anims = (document as Document & { getAnimations?: () => Animation[] })
+      .getAnimations?.();
+    if (anims) {
+      for (const anim of anims) {
+        try {
+          anim.pause();
+          anim.currentTime = tMs;
+        } catch {
+          /* 某些动画不可定位，忽略 */
+        }
+      }
+    }
+    for (const video of Array.from(document.querySelectorAll("video"))) {
+      try {
+        video.pause();
+        video.currentTime = tMs / 1000;
+      } catch {
+        /* 视频元数据未就绪时忽略 */
+      }
+    }
+  };
+};
+
+const FREEZE_STYLE = `
+  html, body { overflow: hidden !important; }
+  * { caret-color: transparent !important; cursor: none !important; }
+  ::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
+  nextjs-portal, [data-nextjs-toast], [data-next-badge-root], #__next-build-watcher { display: none !important; }
+`;
+
+async function launchBrowser(): Promise<Browser> {
+  return chromium.launch({
+    executablePath: resolveBrowserPath(),
+    headless: true,
+    args: [
+      "--hide-scrollbars",
+      "--force-color-profile=srgb",
+      "--font-render-hinting=none",
+      "--disable-lcd-text",
+      "--disable-dev-shm-usage",
+      "--allow-file-access-from-files",
+      "--autoplay-policy=no-user-gesture-required",
+      "--disable-background-timer-throttling",
+      "--disable-renderer-backgrounding",
+      "--disable-backgrounding-occluded-windows",
+    ],
+  });
+}
+
+async function preparePage(
+  browser: Browser,
+  opts: Pick<
+    CaptureOptions,
+    "url" | "width" | "height" | "waitSelector" | "readyTimeoutMs" | "hideSelectors"
+  >,
+): Promise<Page> {
+  const page = await browser.newPage({
+    viewport: { width: opts.width, height: opts.height },
+    deviceScaleFactor: 1,
+    reducedMotion: "no-preference",
+  });
+
+  const timeout = opts.readyTimeoutMs ?? 45_000;
+  await page.goto(opts.url, { waitUntil: "networkidle", timeout });
+
+  if (opts.waitSelector) {
+    await page.waitForSelector(opts.waitSelector, { timeout, state: "visible" });
+  }
+
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await Promise.all(
+      Array.from(document.images)
+        .filter((img) => !img.complete)
+        .map(
+          (img) =>
+            new Promise<void>((resolve) => {
+              img.addEventListener("load", () => resolve(), { once: true });
+              img.addEventListener("error", () => resolve(), { once: true });
+            }),
+        ),
+    );
+  });
+
+  await page.addStyleTag({ content: FREEZE_STYLE }).catch(() => undefined);
+
+  if (opts.hideSelectors?.length) {
+    const selectors = opts.hideSelectors.join(",");
+    await page
+      .addStyleTag({ content: `${selectors} { display: none !important; }` })
+      .catch(() => undefined);
+  }
+
+  await page.evaluate(SEEK_HOOK);
+  return page;
+}
+
+/** 逐帧定位 + 截图。多页面轮流分摊帧号，同一时刻只被一个页面渲染 */
+export async function captureFrames(opts: CaptureOptions): Promise<CaptureResult> {
+  const total = Math.max(1, Math.round(opts.durationSec * opts.fps));
+  const offsetMs = Math.round((opts.startOffsetSec ?? 0) * 1000);
+  const format: FrameFormat = opts.frameFormat ?? "jpeg";
+  const ext = format === "jpeg" ? "jpg" : "png";
+  const workerCount = Math.min(Math.max(opts.workers ?? 1, 1), 4, total);
+
+  await fs.rm(opts.framesDir, { recursive: true, force: true });
+  await fs.mkdir(opts.framesDir, { recursive: true });
+
+  const browser = await launchBrowser();
+  let done = 0;
+
+  try {
+    const pages = await Promise.all(
+      Array.from({ length: workerCount }, () => preparePage(browser, opts)),
+    );
+
+    const worker = async (page: Page, workerIndex: number) => {
+      for (let i = workerIndex; i < total; i += workerCount) {
+        const tMs = offsetMs + Math.round((i * 1000) / opts.fps);
+        await page.evaluate(async (t: number) => {
+          (window as unknown as { __mcpSeek: (v: number) => void }).__mcpSeek(t);
+          // 等两帧，让 React 状态更新与浏览器合成都落地
+          await new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          );
+        }, tMs);
+
+        await page.screenshot({
+          path: path.join(opts.framesDir, `${String(i + 1).padStart(6, "0")}.${ext}`),
+          type: format,
+          ...(format === "jpeg" ? { quality: opts.jpegQuality ?? 90 } : {}),
+          animations: "allow",
+          scale: "css",
+          caret: "hide",
+        });
+
+        done += 1;
+        opts.onProgress?.(done, total);
+      }
+    };
+
+    await Promise.all(pages.map((page, index) => worker(page, index)));
+    return { frames: total, ext };
+  } finally {
+    await browser.close().catch(() => undefined);
+  }
+}
+
+/** 只截一帧静图，用来给用户确认画面 */
+export async function captureStill(
+  opts: Omit<CaptureOptions, "durationSec" | "fps" | "framesDir"> & { outPath: string },
+  atSec: number,
+): Promise<string> {
+  const browser = await launchBrowser();
+  try {
+    const page = await preparePage(browser, opts);
+    await page.evaluate(async (t: number) => {
+      (window as unknown as { __mcpSeek: (v: number) => void }).__mcpSeek(t);
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    }, Math.round(atSec * 1000));
+    await fs.mkdir(path.dirname(opts.outPath), { recursive: true });
+    await page.screenshot({ path: opts.outPath, type: "png", animations: "allow", caret: "hide" });
+    return opts.outPath;
+  } finally {
+    await browser.close().catch(() => undefined);
+  }
+}
+
+function run(cmd: string, args: string[]): Promise<{ code: number; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { windowsHide: true });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+      if (stderr.length > 20_000) stderr = stderr.slice(-20_000);
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code: code ?? -1, stderr }));
+  });
+}
+
+/** 用 ffmpeg 把帧序列编码成 H.264 MP4（可混入音轨） */
+export async function encodeFrames(opts: EncodeOptions): Promise<void> {
+  const input = path.join(opts.framesDir, `%06d.${opts.ext}`);
+  const args = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-framerate",
+    String(opts.fps),
+    "-i",
+    input,
+  ];
+
+  if (opts.audioPath) {
+    args.push("-i", opts.audioPath);
+  } else if (opts.silenceSec) {
+    args.push(
+      "-f",
+      "lavfi",
+      "-t",
+      String(opts.silenceSec),
+      "-i",
+      "anullsrc=channel_layout=stereo:sample_rate=48000",
+    );
+  }
+
+  args.push(
+    "-c:v",
+    "libx264",
+    "-preset",
+    "medium",
+    "-crf",
+    String(opts.crf ?? 18),
+    "-pix_fmt",
+    "yuv420p",
+    "-vf",
+    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+    "-r",
+    String(opts.fps),
+    "-movflags",
+    "+faststart",
+  );
+
+  if (opts.audioPath) {
+    args.push(
+      "-c:a",
+      "aac",
+      "-b:a",
+      "192k",
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      "-shortest",
+    );
+    if (opts.audioVolume !== undefined && opts.audioVolume !== 1) {
+      args.push("-af", `volume=${opts.audioVolume}`);
+    }
+  } else if (opts.silenceSec) {
+    args.push("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest");
+  }
+
+  if (opts.trimSec) {
+    args.push("-t", String(opts.trimSec));
+  }
+
+  args.push(opts.outputPath);
+
+  const { code, stderr } = await run(resolveFfmpegPath(), args);
+  if (code !== 0) {
+    throw new Error(`ffmpeg 编码失败（exit ${code}）：${stderr.slice(-2000)}`);
+  }
+}
+
+/** 给已完成的视频混入整轨音源（不重编码画面） */
+export async function muxAudio(opts: {
+  videoPath: string;
+  audioPath: string;
+  outputPath: string;
+  volume?: number;
+}): Promise<void> {
+  const args = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-i",
+    opts.videoPath,
+    "-i",
+    opts.audioPath,
+    "-map",
+    "0:v:0",
+    "-map",
+    "1:a:0",
+    "-c:v",
+    "copy",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "192k",
+    "-shortest",
+    "-movflags",
+    "+faststart",
+  ];
+  if (opts.volume !== undefined && opts.volume !== 1) {
+    args.push("-af", `volume=${opts.volume}`);
+  }
+  args.push(opts.outputPath);
+
+  const { code, stderr } = await run(resolveFfmpegPath(), args);
+  if (code !== 0) throw new Error(`混音失败（exit ${code}）：${stderr.slice(-2000)}`);
+}
+
+/** 分段拼接：优先无损 copy，失败则重编码 */
+export async function concatSegments(opts: {
+  segments: string[];
+  listPath: string;
+  outputPath: string;
+}): Promise<void> {
+  const list = opts.segments
+    .map((p) => `file '${p.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`)
+    .join("\n");
+  await fs.writeFile(opts.listPath, `${list}\n`, "utf8");
+
+  const base = ["-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", opts.listPath];
+  const copyArgs = [...base, "-c", "copy", "-movflags", "+faststart", opts.outputPath];
+  const copy = await run(resolveFfmpegPath(), copyArgs);
+  if (copy.code === 0) return;
+
+  const reencode = await run(resolveFfmpegPath(), [
+    ...base,
+    "-c:v",
+    "libx264",
+    "-preset",
+    "medium",
+    "-crf",
+    "18",
+    "-pix_fmt",
+    "yuv420p",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "192k",
+    "-movflags",
+    "+faststart",
+    opts.outputPath,
+  ]);
+  if (reencode.code !== 0) {
+    throw new Error(
+      `分段拼接失败：copy 报错 ${copy.stderr.slice(-800)}；重编码报错 ${reencode.stderr.slice(-800)}`,
+    );
+  }
+}
+
+/** 读取生成的视频基本信息，便于回执给调用方 */
+export async function probeVideo(filePath: string): Promise<{
+  sizeBytes: number;
+  durationSec?: number;
+}> {
+  const stat = await fs.stat(filePath);
+  const { code, stderr } = await run(resolveFfmpegPath(), ["-hide_banner", "-i", filePath]);
+  if (code === 0) return { sizeBytes: stat.size };
+  const match = /Duration:\s*(\d+):(\d+):(\d+\.\d+)/.exec(stderr);
+  const durationSec = match
+    ? Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
+    : undefined;
+  return { sizeBytes: stat.size, durationSec };
+}
