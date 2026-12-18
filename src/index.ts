@@ -249,6 +249,8 @@ async function runCli(command: "render" | "still", argv: string[]): Promise<numb
     crf: asNumber("crf"),
     audioPath: asString("audio"),
     audioVolume: asNumber("volume"),
+    bgmPath: asString("bgm"),
+    bgmVolume: asNumber("bgm-volume"),
   });
 
   const info = await probeVideo(outputPath);
@@ -370,6 +372,11 @@ server.registerTool(
       hideSelectors: z.array(z.string()).optional().describe("额外隐藏的元素选择器"),
       audioPath: z.string().optional().describe("混入的音轨绝对路径（mp3/wav/m4a）"),
       audioVolume: z.number().min(0).max(4).optional().describe("音轨音量倍数，默认 1"),
+      bgmPath: z
+        .string()
+        .optional()
+        .describe("背景音乐绝对路径，会自动循环铺满全片并与音轨混成单轨"),
+      bgmVolume: z.number().min(0).max(2).optional().describe("背景音乐音量倍数，默认 0.25（比人声低约 11dB）"),
       crf: z.number().int().min(8).max(30).optional().describe("画质参数，越小越清晰越大，默认 18"),
       workers: z
         .number()
@@ -451,6 +458,8 @@ server.registerTool(
           crf: args.crf,
           audioPath: args.audioPath,
           audioVolume: args.audioVolume,
+          bgmPath: args.bgmPath,
+          bgmVolume: args.bgmVolume,
         });
         console.error(
           `[nextjs-video-mcp] ${id} 采集 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s，编码 ${((Date.now() - startedAt - captureMs) / 1000).toFixed(1)}s`,
@@ -976,7 +985,7 @@ async function main() {
         "  node dist/index.js render --page /render/demo --duration auto --name demo",
         "  node dist/index.js still  --page /render/demo --at 2 --name cover",
         "",
-        "命令行的 render 参数：--page --duration(秒或 auto) --fps --size --name --out-dir --crf --audio --volume --wait-selector --workers --keep-frames",
+        "命令行的 render 参数：--page --duration(秒或 auto) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --wait-selector --workers --keep-frames",
         "",
         "环境变量：",
         "  VIDEO_MCP_BASE_URL    Next.js 服务地址，默认 http://localhost:3000",

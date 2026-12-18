@@ -45,6 +45,10 @@ export interface EncodeOptions {
   crf?: number;
   audioPath?: string;
   audioVolume?: number;
+  /** 背景音乐（循环铺满全片，与人声混成单轨） */
+  bgmPath?: string;
+  /** 背景音乐线性增益，默认 0.12（约 -18dB） */
+  bgmVolume?: number;
   /** 没有音轨但需要统一音频流时，补一条等长静音（分段拼接时用） */
   silenceSec?: number;
   /** 强制截到精确时长，避免 AAC 帧填充导致分段时长累积漂移 */
@@ -298,6 +302,10 @@ export async function encodeFrames(opts: EncodeOptions): Promise<void> {
     );
   }
 
+  if (opts.bgmPath) {
+    args.push("-stream_loop", "-1", "-i", opts.bgmPath);
+  }
+
   args.push(
     "-c:v",
     "libx264",
@@ -315,7 +323,24 @@ export async function encodeFrames(opts: EncodeOptions): Promise<void> {
     "+faststart",
   );
 
-  if (opts.audioPath) {
+  if (opts.audioPath || opts.silenceSec) {
+    if (opts.bgmPath) {
+      const bgmVol = opts.bgmVolume ?? 0.25;
+      const fadeOut = opts.trimSec
+        ? `,afade=t=out:st=${Math.max(0, opts.trimSec - 2.5).toFixed(2)}:d=2.5`
+        : "";
+      args.push(
+        "-filter_complex",
+        `[1:a]volume=${opts.audioVolume ?? 1}[a1];` +
+          `[2:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${bgmVol},` +
+          `afade=t=in:st=0:d=1.5${fadeOut}[a2];` +
+          `[a1][a2]amix=inputs=2:duration=first:normalize=0[aout]`,
+        "-map",
+        "0:v:0",
+        "-map",
+        "[aout]",
+      );
+    }
     args.push(
       "-c:a",
       "aac",
@@ -327,11 +352,9 @@ export async function encodeFrames(opts: EncodeOptions): Promise<void> {
       "2",
       "-shortest",
     );
-    if (opts.audioVolume !== undefined && opts.audioVolume !== 1) {
+    if (!opts.bgmPath && opts.audioVolume !== undefined && opts.audioVolume !== 1) {
       args.push("-af", `volume=${opts.audioVolume}`);
     }
-  } else if (opts.silenceSec) {
-    args.push("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest");
   }
 
   if (opts.trimSec) {

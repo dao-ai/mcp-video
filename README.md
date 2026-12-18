@@ -141,7 +141,7 @@ node dist/index.js render --page /render/brief --duration auto --fps 30 --size v
 node dist/index.js still  --page /render/brief --at 1.5 --name cover     # 出竖版封面图
 ```
 
-`--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --name --out-dir --crf --audio --volume --wait-selector --workers --keep-frames`。
+`--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --wait-selector --workers --keep-frames`。`--bgm` 传一条音乐文件即可循环铺满全片，和 `--audio` 混成一条音轨（默认增益 0.25，约比人声低 12dB）。
 
 ## 案例：机枢日报 → 竖版晨报视频
 
@@ -150,7 +150,7 @@ node dist/index.js still  --page /render/brief --at 1.5 --name cover     # 出�
 ```powershell
 npm run brief            # 只解析 md
 npm run narrate          # 只做旁白（zh-CN-XiaoxiaoNeural，+10%）
-powershell -File scripts\render-brief.ps1              # 全链路（-Force 重出 / -DryRun 只解析 / -NoVoice 纯字卡）
+powershell -File scripts\render-brief.ps1              # 全链路（-Force 重出 / -DryRun 只解析 / -NoVoice 纯字卡 / -NoBgm 不垫乐 / -BgmVolume 0.25）
 ```
 
 实测 5 条要闻出 70.1s 成片（1080x1920、30fps、8.9MB、带旁白），采集 2102 帧约 140ms/帧，全流程约 6 分钟，零 API 成本（edge-tts 免费）。设计取舍、镜头节奏、旁白对齐、失败处理见 [docs/brief-video-pipeline.md](docs/brief-video-pipeline.md)。

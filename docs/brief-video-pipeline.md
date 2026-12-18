@@ -38,6 +38,15 @@
 - 每段镜头时长 = 音频时长 + 0.6s（开场/结尾 +0.9s），最短 2.8s；`blocks[i].startSec` 是累计值。整轨旁白按同样边界补静音拼接，音画严格同长（实测 70.07s vs 70.07s）。
 - 旁白失败不阻断出片：`render-brief.ps1` 记日志后自动退回纯字卡版（旧固定节奏 5.2s/段）；要主动关掉用 `-NoVoice`。
 
+## 二·六、背景音乐
+
+- 音源：`assets/bgm/tech-news.m4a`（72s，AAC 44.1k 立体声）。原创生成、无版权风险，风格是克制的科技资讯垫音（低频铺底 + 轻脉冲 + 钢琴点缀，约 92 BPM，无旋律钩子），可直接循环。
+- 混法：`encodeFrames` 用 `-stream_loop -1` 循环铺满，`aformat` 强制 48k/立体声后 `volume=0.25`，与人声 `amix=inputs=2:duration=first:normalize=0`，**混成一条音轨**，不做双轨。片头 1.5s 淡入；已知精确时长时（`trimSec`）末尾 2.5s 淡出。
+- 增益口径（实测校准，别照抄「−18dB」）：这条 BGM 源自身均值只有 −22.9dB（max −1.8），按 −18dB 线性衰减（0.12）后落到约 −41dB，等于听不见。默认取 `0.25`（−12dB），垫乐均值约 −35dB，比人声（均值 −23dB）低 12dB 左右——听得见但不抢话。要更明显用 `0.35`，要更含蓄用 `0.18`。
+- 归一化关掉（`normalize=0`）是关键：开默认 normalize 时 amix 会自动把两路各降一半，人声会被 BGM 拖低 6dB。
+- 参数：CLI `--bgm <路径> --bgm-volume 0.25`；MCP `render_video` 的 `bgmPath` / `bgmVolume`；流水线脚本 `-NoBgm` 关掉、`-BgmVolume 0.25` 调节、`-BgmPath` 换曲。
+- 音量校验：`ffmpeg -i x.mp4 -af volumedetect -f null NUL`。带 BGM 后人声成片 mean 仍约 −23dB、max −5dB 左右（垫乐只抬高零点几 dB，说明确实压在下面且没削顶）。
+
 ## 三、页面与画面
 
 - `E:\ai\nextjs\src\app\render\brief\page.tsx`：服务端组件，`await connection()` 后每次请求现读 `data/brief-latest.json`（Next 16 开了 `cacheComponents`，不能用 `export const dynamic`，动态边界必须走 Suspense + connection）。
@@ -63,13 +72,15 @@ node E:\ai\mcp-video\scripts\narrate.mjs --date 2026-12-18
 node E:\ai\mcp-video\scripts\narrate.mjs --voice zh-CN-YunxiNeural --rate +18%
 
 # 手动出片（Next.js dev server 需先 npm run dev）
-node E:\ai\mcp-video\dist\index.js render --page /render/brief --duration auto --audio E:\ai\mcp-video\data\narration-2026-12-18.m4a --name brief-2026-12-18
+node E:\ai\mcp-video\dist\index.js render --page /render/brief --duration auto --audio E:\ai\mcp-video\data\narration-2026-12-18.m4a --bgm E:\ai\mcp-video\assets\bgm\tech-news.m4a --bgm-volume 0.12 --name brief-2026-12-18
 
 # 一条命令跑完整条链（解析 → 旁白 → 起服务 → 出片 → 写锁 → 记日志）
 powershell -NoProfile -ExecutionPolicy Bypass -File E:\ai\mcp-video\scripts\render-brief.ps1
 powershell ... -File ...\render-brief.ps1 -Date 2026-12-17 -Force   # 补出/重出
 powershell ... -File ...\render-brief.ps1 -DryRun                    # 只解析，不出片
 powershell ... -File ...\render-brief.ps1 -NoVoice                   # 出纯字卡版
+powershell ... -File ...\render-brief.ps1 -NoBgm                     # 不垫 BGM
+powershell ... -File ...\render-brief.ps1 -BgmVolume 0.18            # 调 BGM 大小
 ```
 
 ## 五、运维与失败处理
@@ -93,7 +104,7 @@ powershell ... -File ...\render-brief.ps1 -NoVoice                   # 出纯字
 
 ## 七、下一步可选项
 
-1. **配乐**：再来一条 BGM 轨，`amix` 压到 −18dB 垫底；需要一段可循环的免版权音乐。
+1. ~~**配乐**：再来一条 BGM 轨，`amix` 压到 −18dB 垫底~~ 已完成，见「二·六」。换曲直接替换 `assets/bgm/tech-news.m4a`，或给 `render-brief.ps1` 加 `-BgmPath`。
 2. **投放**：成片目前落在 `renders/`；要自动推飞书/公众号/抖音，需要另加发布环节（飞书消息必须含「热点」关键词，且不要和晨报双卡混发）。
 3. **封面**：`node dist/index.js still --page /render/brief --at 1.5` 可直接出竖版封面图，和公众号封面套同一套视觉。
 4. **字数/语速自适应**：条目多或稿子长时，按目标时长反算语速（当前固定 `+10%`，70s 片子对抖音偏长，想压到 55s 左右可试 `+20%`）。

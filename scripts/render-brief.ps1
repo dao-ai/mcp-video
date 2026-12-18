@@ -3,7 +3,10 @@
   [switch]$Force,
   [switch]$DryRun,
   [switch]$KeepServer,
-  [switch]$NoVoice
+  [switch]$NoVoice,
+  [switch]$NoBgm,
+  [string]$BgmPath = '',
+  [string]$BgmVolume = '0.25'
 )
 
 # 每日「机枢日报」→ 竖版视频：解析 md → 旁白与镜头时长 → 渲染页面 → ffmpeg 出片
@@ -154,6 +157,13 @@ try {
   $errOut = Join-Path $LogDir 'brief-render-last.err.log'
   $renderArgs = @('dist\index.js', 'render', '--page', $PagePath, '--duration', 'auto', '--fps', '30', '--size', 'vertical', '--name', "brief-$Date", '--out-dir', $OutputDir)
   if ($narrationPath) { $renderArgs += @('--audio', $narrationPath) }
+  $bgmPath = if ($BgmPath) { $BgmPath } else { Join-Path $ProjectDir 'assets\bgm\tech-news.m4a' }
+  if (-not $NoBgm -and (Test-Path $bgmPath)) {
+    $renderArgs += @('--bgm', $bgmPath, '--bgm-volume', $BgmVolume)
+    Write-Log ("BGM：{0}（增益 {1}）" -f (Split-Path $bgmPath -Leaf), $BgmVolume)
+  } elseif (-not $NoBgm) {
+    Write-Log "BGM 文件缺失（$bgmPath），本次不垫乐"
+  }
   Push-Location $ProjectDir
   $oldEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
