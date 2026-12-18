@@ -73,26 +73,25 @@ const cutSentence = (s, max = 46) => {
   return `${head.slice(0, lastStop > 12 ? lastStop : max)}…`;
 };
 
-// 把一段拆成「首要结论」+「补充细节」，竖屏视频里分两行更好读
-const splitLead = (paragraph, leadMax = 26, detailMax = 66) => {
+// 按标点切句，避免把一句话攔腰截断（截断后 TTS 会念出半句，屏幕上也是「每块 GPU 按小…」）
+const splitSentences = (text) =>
+  (String(text ?? "").match(/[^。！？]+[。！？]?/g) ?? []).map((s) => s.trim()).filter(Boolean);
+
+const trimTo = (text, max) => {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max);
+  const cut = Math.max(head.lastIndexOf("。"), head.lastIndexOf("，"), head.lastIndexOf("；"));
+  return `${cut > 8 ? head.slice(0, cut) : head}。`;
+};
+
+// 一段 → 「结论句」+「细节句」，都按整句收尾，不留省略号
+const splitLead = (paragraph, leadMax = 42, detailMax = 72) => {
   if (!paragraph) return { point: "", detail: "" };
-  const marks = /[。！？；]/;
-  let cut = -1;
-  for (let i = 0; i < paragraph.length; i += 1) {
-    if (marks.test(paragraph[i])) {
-      cut = i + 1;
-      break;
-    }
-  }
-  const first = cut > 0 ? paragraph.slice(0, cut) : paragraph;
-  const rest = cut > 0 ? paragraph.slice(cut).trim() : "";
-  if (first.length > leadMax && rest === "") {
-    return { point: cutSentence(paragraph, leadMax), detail: "" };
-  }
-  return {
-    point: cutSentence(first, leadMax),
-    detail: rest ? cutSentence(rest, detailMax) : "",
-  };
+  const sents = splitSentences(paragraph);
+  if (sents.length === 0) return { point: "", detail: "" };
+  const point = trimTo(sents[0], leadMax);
+  const rest = sents.slice(1).join("");
+  return { point, detail: rest ? trimTo(rest, detailMax) : "" };
 };
 
 const numbered = blocks

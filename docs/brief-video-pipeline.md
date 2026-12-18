@@ -19,42 +19,57 @@
 10:30  Windows 计划任务 McpVideo-BriefVideo
          ↓ scripts/render-brief.ps1
          ├─ scripts/brief-json.mjs  解析 md → data/brief-<date>.json + data/brief-latest.json
-         │     · 标题、导语（≤40 字）、5 条 {序号, 小标题, 结论≤26 字, 细节≤66 字}、一句判断、免责
-         │     · 同时算出 durationSec（开场 5.2 + 每条 5.2 + 结尾 6.4）
+         │     · 标题、导语（≤40 字）、5 条 {序号, 小标题, 结论句, 细节句}、一句判断、免责
+         │     · 一律按整句收尾，不出省略号（截断的半句会让 TTS 念出残句）
+         ├─ scripts/narrate.mjs     edge-tts 合成旁白（每段一个 mp3）
+         │     · 用真实音频时长反推每段镜头时长 → 写回 blocks[]（startSec / durationSec）
+         │     · 每段补静音对齐后拼成整轨 data/narration-<date>.m4a
          ├─ 确保 http://localhost:3000 在线（不在就拉起 E:\ai\nextjs 的 dev server）
-         └─ node dist/index.js render --page /render/brief --duration auto
+         └─ node dist/index.js render --page /render/brief --duration auto --audio <旁白>
                └─ renders/brief-<date>-<时间戳>.mp4
 ```
 
-关键设计：**时长由数据侧算好写进 JSON，页面读它，CLI 用 `--duration auto` 读页面**（页面暴露 `window.__meta.durationSec`）。条目数变化时三处不会漂移，只有 `brief-json.mjs` 是唯一真相。
+关键设计：**时长由数据侧算好写进 JSON，页面读它，CLI 用 `--duration auto` 读页面**（页面暴露 `window.__meta.durationSec`）。条目数、语速变化时三处不会漂移，`narrate.mjs` 产出的 `blocks[]` 是唯一真相。
+
+## 二·五、旁白与对口字幕
+
+- TTS 用 **edge-tts**（微软 Edge 的朗读接口，`msedge-tts` npm 包）：免费、无需 key、中文音色好，直连可用（`speech.platform.bing.com` 在本机可达）。默认 `zh-CN-XiaoxiaoNeural`，语速 `+10%`；换音色/语速改环境变量 `BRIEF_VOICE` / `BRIEF_VOICE_RATE` 或脚本参数。
+- 念什么：开场念「标题 + 导语」，每条念「小标题 + 结论句」，结尾念「一句判断」。**屏幕上显示的正是这几句**，所以画面本身就是逐句对口字幕，不需要另叠字幕轨。
+- 每段镜头时长 = 音频时长 + 0.6s（开场/结尾 +0.9s），最短 2.8s；`blocks[i].startSec` 是累计值。整轨旁白按同样边界补静音拼接，音画严格同长（实测 70.07s vs 70.07s）。
+- 旁白失败不阻断出片：`render-brief.ps1` 记日志后自动退回纯字卡版（旧固定节奏 5.2s/段）；要主动关掉用 `-NoVoice`。
 
 ## 三、页面与画面
 
 - `E:\ai\nextjs\src\app\render\brief\page.tsx`：服务端组件，`await connection()` 后每次请求现读 `data/brief-latest.json`（Next 16 开了 `cacheComponents`，不能用 `export const dynamic`，动态边界必须走 Suspense + connection）。
-- `brief-scene.tsx`：客户端组件，暴露 `window.__seek(tMs)`，全部画面由 `t` 纯函数推导，无 setTimeout / Date.now / 随机数，所以能逐帧复现。
-- 镜头节奏（共 37.6s，5 条时）：
+- `brief-scene.tsx`：客户端组件，暴露 `window.__seek(tMs)`，全部画面由 `t` 纯函数推导，无 setTimeout / Date.now / 随机数，所以能逐帧复现。取当前镜头用 `blocks` 的 `startSec/durationSec` 二分，进入动画在每段开头 0.28 内完成。
+- 镜头节奏（有旁白时由音频决定，下面是 5 条要闻的实测值，共 70s）：
 
 | 段落 | 时长 | 画面 |
 |---|---|---|
-| 开场 | 5.2s | 品牌条 + 日期、`AI 每日要闻`、大标题（84px）、强调线、导语、`今日 5 条要闻 · 38 秒看完` |
-| 每条要闻 | 5.2s × N | 大号序号 01–05、小标题（70px）、强调线、结论行（44px 粗）、细节段（34px 灰）、底部进度条 |
-| 结尾 | 6.4s | `一句判断` + 正文（48px）、关注引导、免责声明 |
+| 开场 | 9.4s | 品牌条 + 日期、`AI 每日要闻`、大标题（84px）、强调线、导语、`今日 5 条要闻 · 70 秒听完` |
+| 每条要闻 | 6.9–13.4s | 大号序号 01–05、小标题（70px）、强调线、结论句（44px 粗）、细节段（34px 灰）、底部进度条 |
+| 结尾 | 11.4s | `一句判断` + 正文（48px）、关注引导、免责声明 |
 
 字体按用户老花眼需求放大：正文最小 34px，标题 70–84px；同时靠字数上限控制换行，不靠自动缩放。
 
 ## 四、命令
 
 ```powershell
-# 只解析数据和时长，不出片（几秒）
+# 只解析数据（几秒）
 node E:\ai\mcp-video\scripts\brief-json.mjs --date 2026-12-18
 
-# 手动出片（Next.js dev server 需先 npm run dev）
-node E:\ai\mcp-video\dist\index.js render --page /render/brief --duration auto --fps 30 --size vertical --name brief-2026-12-18
+# 单独做旁白（约 40s，7 段）
+node E:\ai\mcp-video\scripts\narrate.mjs --date 2026-12-18
+node E:\ai\mcp-video\scripts\narrate.mjs --voice zh-CN-YunxiNeural --rate +18%
 
-# 一条命令跑完整条链（自己管 dev server、写去重锁、记日志）
+# 手动出片（Next.js dev server 需先 npm run dev）
+node E:\ai\mcp-video\dist\index.js render --page /render/brief --duration auto --audio E:\ai\mcp-video\data\narration-2026-12-18.m4a --name brief-2026-12-18
+
+# 一条命令跑完整条链（解析 → 旁白 → 起服务 → 出片 → 写锁 → 记日志）
 powershell -NoProfile -ExecutionPolicy Bypass -File E:\ai\mcp-video\scripts\render-brief.ps1
 powershell ... -File ...\render-brief.ps1 -Date 2026-12-17 -Force   # 补出/重出
 powershell ... -File ...\render-brief.ps1 -DryRun                    # 只解析，不出片
+powershell ... -File ...\render-brief.ps1 -NoVoice                   # 出纯字卡版
 ```
 
 ## 五、运维与失败处理
@@ -69,15 +84,16 @@ powershell ... -File ...\render-brief.ps1 -DryRun                    # 只解析
 
 | 项 | 数值 |
 |---|---|
-| 成片 | 37.6s / 1080x1920 / 30fps / H.264 crf18 / 4.6 MB |
-| 采集 | 1128 帧，约 140ms/帧（首轮页面首次编译时会明显更慢，稳定后 110–150ms） |
-| 编码 | libx264 medium，约 20–30s |
-| 单次总耗时 | 162s |
-| 成本 | 0（无 API、无模型调用） |
+| 成片 | 70.1s / 1080x1920 / 30fps / H.264 crf18 + AAC 128k |
+| 旁白 | edge-tts 7 段，zh-CN-XiaoxiaoNeural `+10%`，约 40s 合成 |
+| 采集 | 2102 帧，约 140ms/帧（首轮页面首次编译时会明显更慢，稳定后 110–150ms） |
+| 编码 | libx264 medium，约 40s |
+| 单次总耗时 | 约 6 分钟 |
+| 成本 | 0（edge-tts 免费、无模型调用） |
 
 ## 七、下一步可选项
 
-1. **配音与口播字幕**：TTS 先出声 → 用真实音频时长反推每段帧区间（当前每段固定 5.2s）。要先定用哪个 TTS（豆包语音/本地 piper）和是否逐句对齐。
-2. **配乐**：把 `--audio` 指向一段固定 BGM，自动 loop 到片长，混成单轨。
-3. **投放**：成片目前落在 `renders/`；要自动推飞书/公众号/抖音，需要另加发布环节（飞书消息必须含「热点」关键词，且不要和晨报双卡混发）。
-4. **封面**：`node dist/index.js still --page /render/brief --at 1.5` 可直接出竖版封面图，和公众号封面套同一套视觉。
+1. **配乐**：再来一条 BGM 轨，`amix` 压到 −18dB 垫底；需要一段可循环的免版权音乐。
+2. **投放**：成片目前落在 `renders/`；要自动推飞书/公众号/抖音，需要另加发布环节（飞书消息必须含「热点」关键词，且不要和晨报双卡混发）。
+3. **封面**：`node dist/index.js still --page /render/brief --at 1.5` 可直接出竖版封面图，和公众号封面套同一套视觉。
+4. **字数/语速自适应**：条目多或稿子长时，按目标时长反算语速（当前固定 `+10%`，70s 片子对抖音偏长，想压到 55s 左右可试 `+20%`）。

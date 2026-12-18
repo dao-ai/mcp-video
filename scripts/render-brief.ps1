@@ -2,10 +2,11 @@
   [string]$Date = (Get-Date -Format 'yyyy-MM-dd'),
   [switch]$Force,
   [switch]$DryRun,
-  [switch]$KeepServer
+  [switch]$KeepServer,
+  [switch]$NoVoice
 )
 
-# 每日「机枢日报」→ 竖版视频：解析 md → 渲染页面 → ffmpeg 出片
+# 每日「机枢日报」→ 竖版视频：解析 md → 旁白与镜头时长 → 渲染页面 → ffmpeg 出片
 # 用法： powershell -ExecutionPolicy Bypass -File E:\ai\mcp-video\scripts\render-brief.ps1
 # 退出码：0 成功或已出过片；3 缺日报；4 渲染失败；5 依赖缺失
 
@@ -90,6 +91,42 @@ try {
     exit 0
   }
 
+  # 1.5 旁白与镜头时长（edge-tts，免费；失败则退回纯字卡版）
+  $narrationPath = $null
+  if (-not $NoVoice) {
+    $voiceJson = Join-Path $LogDir 'brief-narrate-last.json'
+    $voiceErr = Join-Path $LogDir 'brief-narrate-last.err.log'
+    Push-Location $ProjectDir
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      & $node 'scripts\narrate.mjs' --date $Date 1> $voiceJson 2> $voiceErr
+      $voiceCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $oldEap
+      Pop-Location
+    }
+    $voiceOut = if (Test-Path $voiceJson) { Get-Content $voiceJson -Raw -Encoding UTF8 } else { '' }
+    if ($voiceCode -eq 0) {
+      try {
+        $narrationPath = (Get-Content (Join-Path $ProjectDir 'data\brief-latest.json') -Raw -Encoding UTF8 | ConvertFrom-Json).narration.path
+      } catch { $narrationPath = $null }
+      $voiceSum = try { $voiceOut | ConvertFrom-Json } catch { $null }
+      if ($voiceSum) {
+        Write-Log ("旁白合成完成：{0} 段 · {1}s · 音色 {2} {3}" -f $voiceSum.blocks, $voiceSum.durationSec, $voiceSum.voice, $voiceSum.rate)
+      } else {
+        Write-Log ("旁白合成完成：" + ($voiceOut -replace '\s+', ' ').Trim())
+      }
+      $segLines = if (Test-Path $voiceErr) { (Get-Content $voiceErr -Encoding UTF8 | Where-Object { $_ -match '镜头' }) -join '；' } else { '' }
+      if ($segLines) { Write-Log ("各段时长：" + $segLines) }
+    } else {
+      $tail = if (Test-Path $voiceErr) { (Get-Content $voiceErr -Tail 5 -Encoding UTF8) -join ' | ' } else { '' }
+      Write-Log ("旁白合成失败（exit $voiceCode），改出纯字卡版：$tail")
+    }
+  } else {
+    Write-Log 'NoVoice：跳过旁白，出纯字卡版'
+  }
+
   # 2. 确保 Next.js 服务在跑
   $serverStarted = $false
   if (-not (Test-Server)) {
@@ -115,11 +152,13 @@ try {
   # 3. 出片（stdout 拿 JSON 回执，stderr 落文件）
   $jsonOut = Join-Path $LogDir 'brief-render-last.json'
   $errOut = Join-Path $LogDir 'brief-render-last.err.log'
+  $renderArgs = @('dist\index.js', 'render', '--page', $PagePath, '--duration', 'auto', '--fps', '30', '--size', 'vertical', '--name', "brief-$Date", '--out-dir', $OutputDir)
+  if ($narrationPath) { $renderArgs += @('--audio', $narrationPath) }
   Push-Location $ProjectDir
   $oldEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   try {
-    & $node 'dist\index.js' 'render' '--page' $PagePath '--duration' 'auto' '--fps' '30' '--size' 'vertical' '--name' "brief-$Date" '--out-dir' $OutputDir 1> $jsonOut 2> $errOut
+    & $node @renderArgs 1> $jsonOut 2> $errOut
     $code = $LASTEXITCODE
   } finally {
     $ErrorActionPreference = $oldEap

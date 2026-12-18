@@ -145,14 +145,15 @@ node dist/index.js still  --page /render/brief --at 1.5 --name cover     # 出�
 
 ## 案例：机枢日报 → 竖版晨报视频
 
-`scripts/brief-json.mjs` 把公众号日报 md 解析成镜头数据，`src/app/render/brief/` 是配套场景页，`scripts/render-brief.ps1` 串起「解析 → 起 dev server → 出片 → 写锁 → 记日志」，已注册为每日 10:30 的 Windows 计划任务 `McpVideo-BriefVideo`。
+`scripts/brief-json.mjs` 把公众号日报 md 解析成镜头数据，`scripts/narrate.mjs` 用 edge-tts 合成旁白并用**真实音频时长反推每段镜头时长**，`src/app/render/brief/` 是配套场景页，`scripts/render-brief.ps1` 串起「解析 → 旁白 → 起 dev server → 出片 → 写锁 → 记日志」，已注册为每日 10:30 / 11:30 / 15:30 的 Windows 计划任务 `McpVideo-BriefVideo`。
 
 ```powershell
-node scripts/brief-json.mjs --date 2026-12-18          # 只解析
-powershell -File scripts\render-brief.ps1              # 全链路（-Force 重出 / -DryRun 只解析）
+npm run brief            # 只解析 md
+npm run narrate          # 只做旁白（zh-CN-XiaoxiaoNeural，+10%）
+powershell -File scripts\render-brief.ps1              # 全链路（-Force 重出 / -DryRun 只解析 / -NoVoice 纯字卡）
 ```
 
-实测 5 条要闻出 37.6s 成片（1080x1920、30fps、4.6MB），采集 1128 帧约 110ms/帧，全流程 162s，零 API 成本。设计取舍、镜头节奏、失败处理见 [docs/brief-video-pipeline.md](docs/brief-video-pipeline.md)。
+实测 5 条要闻出 70.1s 成片（1080x1920、30fps、8.9MB、带旁白），采集 2102 帧约 140ms/帧，全流程约 6 分钟，零 API 成本（edge-tts 免费）。设计取舍、镜头节奏、旁白对齐、失败处理见 [docs/brief-video-pipeline.md](docs/brief-video-pipeline.md)。
 
 ## 客户端配置
 
