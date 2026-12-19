@@ -52,7 +52,7 @@ console.log(text);
 if (res.isError) fail("render_video 返回错误");
 if (!/已完成/.test(text)) fail("渲染未在等待时间内完成");
 
-const file = /([A-Za-z]:\\[^\n]+\.mp4)/.exec(text)?.[1];
+const file = /((?:[A-Za-z]:\\|\/)[^\n]+\.mp4)/.exec(text)?.[1];
 if (!file) fail("回执里没有成片路径");
 if (!fs.existsSync(file)) fail(`成片不存在：${file}`);
 const sizeMB = fs.statSync(file).size / 1024 / 1024;

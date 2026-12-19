@@ -131,3 +131,75 @@
 | 客户端超时但服务还在跑 | 片子太长 | 用 `get_render` 取 `jobId` 结果，或拆成 `render_storyboard` |
 | 拼接后时长不对 | 音轨采样率不一致 | 服务已强制 48k；自己拼段时别混 44.1k |
 | 成片末尾有静音尾巴 | AAC 编码补齐 | 传 `trimSec`（`render_storyboard` 自动处理） |
+
+## 七、OpenClaw 接入
+
+OpenClaw 的 Gateway 常驻运行，由它 spawn 这个 stdio 服务；但**画布不会替我们起**，3000 一断，所有渲染都报连不上。
+
+前置：
+
+```powershell
+cd E:\ai\mcp-video
+npm run build        # 改过 src 就必须重建，OpenClaw 跑的是 dist/index.js
+npm run site         # 画布常驻 3000，另开一个窗口挂着
+```
+
+### 方式一：CLI（推荐）
+
+`openclaw mcp add` 会在保存前先探测一遍服务。路径用正斜杠，省掉 Windows 反斜杠在 JSON 里的双写：
+
+```powershell
+openclaw mcp add nextjs-video `
+  --command node `
+  --arg E:/ai/mcp-video/dist/index.js `
+  --env VIDEO_MCP_BASE_URL=http://localhost:3000 `
+  --env VIDEO_MCP_OUTPUT_DIR=E:/ai/mcp-video/renders `
+  --cwd E:/ai/mcp-video `
+  --timeout 180
+```
+
+### 方式二：写进 `~/.openclaw/openclaw.json`
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "nextjs-video": {
+        "command": "node",
+        "args": ["E:/ai/mcp-video/dist/index.js"],
+        "cwd": "E:/ai/mcp-video",
+        "env": {
+          "VIDEO_MCP_BASE_URL": "http://localhost:3000",
+          "VIDEO_MCP_OUTPUT_DIR": "E:/ai/mcp-video/renders"
+        },
+        "requestTimeoutMs": 180000,
+        "enabled": true
+      }
+    }
+  }
+}
+```
+
+- `command` 必填，`args` / `env` / `cwd` / `enabled` 可选；`enabled: false` 是留着定义但不连接
+- **一个服务器只能二选一**：要么 `command`（stdio），要么 `url`（HTTP）。同时写会被配置校验拒掉。这个 MCP 是纯 stdio，只填 `command` 那套
+
+### 方式三：Control UI
+
+设置 → MCP → Add server，名字 `nextjs-video`，传输选 **Stdio**，命令 `node E:/ai/mcp-video/dist/index.js`；保存后到页面下方的配置编辑器补 `env` 和超时。
+
+### 验证
+
+```powershell
+openclaw mcp doctor nextjs-video --probe   # 真开一次客户端会话，证明可达
+openclaw mcp status --verbose              # Gateway 在跑时只能用这个看已存定义
+```
+
+坑：`--probe` 若遇到本地 Gateway 占用状态目录会拒绝执行，要求先停 Gateway。所以验证顺序是「停 Gateway → probe → 再起 Gateway」，或者干脆在 Control UI 里看工具清单。
+
+### Windows 上的三个专有坑
+
+1. **`env` 里的进程注入变量会被静默丢弃**：`NODE_OPTIONS`、`PYTHONSTARTUP`、`LD_*`、`DYLD_*`、`BASH_FUNC_*` 等一律被过滤并只记一条 warning。我们只用 `VIDEO_MCP_*`，不受影响；以后也别想靠 `NODE_OPTIONS` 给这个服务传参。
+2. **写操作要先停 Gateway**：`add`、`set`、`configure`、`tools`、`unset` 都要求先停本地 Gateway，运行期间改配置只能走 Control UI。
+3. **长片超时**：OpenClaw 默认 `requestTimeoutMs` 是 60 秒，`render_video` 出 15 秒以上的片子必然超时。要么按上面写到 180000，要么让智能体改用 `render_storyboard` 分段 + `get_render` 轮询 `jobId`。
+
+OpenClaw 跑在 **WSL** 里时路径、Chromium、systemd 常驻、日常更新流程都不一样，另见 [openclaw-wsl.md](openclaw-wsl.md)。
