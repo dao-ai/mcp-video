@@ -12,6 +12,9 @@
     "start": "node dist/index.js",
     "dev": "tsc -p tsconfig.json --watch",
     "e2e": "node test/e2e.mjs",
+    "prompts": "node test/prompts-smoke.mjs",
+    "example": "node scripts/example-inline.mjs",
+    "example:storyboard": "node test/example-storyboard.mjs",
     "brief": "node scripts/brief-json.mjs",
     "narrate": "node scripts/narrate.mjs",
     "brief:all": "node scripts/brief-json.mjs && node scripts/narrate.mjs"

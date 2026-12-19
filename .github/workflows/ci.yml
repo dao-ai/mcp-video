@@ -33,3 +33,6 @@ jobs:
         run: |
           node dist/index.js --version
           node dist/index.js --help | head -n 3
+
+      - name: 提示词模板冒烟
+        run: npm run prompts

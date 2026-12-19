@@ -1,0 +1,123 @@
+<!doctype html>
+<!--
+  内联动画片最小示例：给 MCP 的 render_video 传 --page file:///.../inline-motion.html
+  或 MCP 里直接把本文件内容当 html 参数传入。
+  规矩：画面状态只能由时间纯函数推导，禁止 Math.random / setTimeout 驱动视觉。
+-->
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>inline motion</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #0b1020;
+        color: #f8fafc;
+        font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+      }
+      .stage {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        display: grid;
+        place-items: center;
+      }
+      /* 背景光斑：纯 CSS 循环动画，服务会自动定位它的时间轴 */
+      .glow {
+        position: absolute;
+        width: 1200px;
+        height: 1200px;
+        border-radius: 50%;
+        filter: blur(120px);
+        opacity: 0.55;
+        animation: drift 6s ease-in-out infinite alternate;
+      }
+      .glow.a {
+        background: #2563eb;
+        left: -420px;
+        top: -380px;
+      }
+      .glow.b {
+        background: #0891b2;
+        right: -460px;
+        bottom: -420px;
+        animation-delay: -3s;
+      }
+      @keyframes drift {
+        from {
+          transform: translate3d(0, 0, 0) scale(1);
+        }
+        to {
+          transform: translate3d(80px, -60px, 0) scale(1.12);
+        }
+      }
+
+      .content {
+        position: relative;
+        text-align: center;
+        padding: 0 96px;
+      }
+      .kicker {
+        font-size: 44px;
+        letter-spacing: 0.32em;
+        color: #7dd3fc;
+        animation: rise 0.9s 0.1s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+      }
+      .title {
+        margin-top: 42px;
+        font-size: 132px;
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        line-height: 1.08;
+        animation: rise 1s 0.25s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+      }
+      .rule {
+        margin: 56px auto 0;
+        width: 0;
+        height: 6px;
+        background: #38bdf8;
+        border-radius: 999px;
+        animation: grow 0.9s 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+      }
+      .sub {
+        margin-top: 52px;
+        font-size: 48px;
+        color: #cbd5e1;
+        animation: rise 0.9s 0.95s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+      }
+      @keyframes rise {
+        from {
+          opacity: 0;
+          transform: translateY(56px);
+        }
+        to {
+          opacity: 1;
+          transform: none;
+        }
+      }
+      @keyframes grow {
+        from {
+          width: 0;
+        }
+        to {
+          width: 220px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="stage">
+      <div class="glow a"></div>
+      <div class="glow b"></div>
+      <div class="content">
+        <div class="kicker">MCP VIDEO</div>
+        <div class="title">页面即画布</div>
+        <div class="rule"></div>
+        <div class="sub">逐帧定位 · 稳定可复现</div>
+      </div>
+    </div>
+  </body>
+</html>

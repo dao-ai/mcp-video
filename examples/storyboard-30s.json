@@ -1,0 +1,22 @@
+{
+  "name": "demo-storyboard-30s",
+  "size": "vertical",
+  "fps": 30,
+  "segments": [
+    {
+      "html": "<div style='display:grid;place-items:center;height:100vh;background:#0b1020;color:#fff;font:800 120px/1.15 system-ui;letter-spacing:-.03em;text-align:center'><div style='animation:up 1.1s cubic-bezier(.2,.8,.2,1) both'>30 秒<br/><span style='color:#7dd3fc'>分镜示例</span></div><style>@keyframes up{from{opacity:0;transform:translateY(70px)}to{opacity:1;transform:none}}</style></div>",
+      "durationSec": 4,
+      "note": "片头标题"
+    },
+    {
+      "html": "<div style='height:100vh;background:#0b1020;color:#f8fafc;font-family:system-ui;padding:160px 90px;box-sizing:border-box'><div style='display:flex;align-items:center;gap:28px'><span style='width:14px;height:80px;background:#7dd3fc;border-radius:8px;animation:grow .8s cubic-bezier(.2,.8,.2,1) both'></span><div style='font:700 96px/1.15 system-ui;animation:in .9s .15s cubic-bezier(.2,.8,.2,1) both'>三条要闻</div></div><div style='margin-top:110px;font:500 52px/1.65 system-ui;color:#cbd5e1;display:grid;gap:56px'><div style='animation:in .8s .35s both'>一是 内容</div><div style='animation:in .8s .55s both'>二是 内容</div><div style='animation:in .8s .75s both'>三是 内容</div></div><style>@keyframes in{from{opacity:0;transform:translateY(40px)}to{opacity:1;transform:none}}@keyframes grow{from{height:0}to{height:80px}}</style></div>",
+      "durationSec": 14,
+      "note": "主体：三条要闻依次进入"
+    },
+    {
+      "html": "<div style='display:grid;place-items:center;height:100vh;background:#0b1020;color:#fff;font-family:system-ui'><div style='text-align:center;padding:0 90px'><div style='font:600 64px/1.5 system-ui;color:#e2e8f0;animation:in 1s both'>一句判断：抓住趋势，不必追赶工具。</div><div style='margin-top:90px;font:700 68px/1 system-ui;color:#7dd3fc;animation:in 1s .4s both'>关注「机枢漫笔」</div></div><style>@keyframes in{from{opacity:0;transform:translateY(36px)}to{opacity:1;transform:none}}</style></div>",
+      "durationSec": 5,
+      "note": "尾板：一句判断 + 关注引导"
+    }
+  ]
+}

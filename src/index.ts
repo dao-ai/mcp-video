@@ -342,7 +342,7 @@ server.registerTool(
   {
     title: "把 Next.js 页面渲染成视频",
     description:
-      "把 Next.js 页面（或任意 URL / 内联 HTML）当画布：真实 Chrome 逐帧定位动画并截图，再用 ffmpeg 编码为 H.264 MP4。逐帧定位不是录屏，所以画面稳定可复现、不卡不掉帧。页面定义 window.__seek(tMs) 可精确控制动画进度；未定义时自动定位 CSS 动画与 <video> 时间轴。长视频会返回任务 id，用 get_render 轮询。",
+      "【短片首选，≤15 秒】把 Next.js 页面（或任意 URL / 内联 HTML）当画布：真实 Chrome 逐帧定位动画并截图，再用 ffmpeg 编码为 H.264 MP4。逐帧定位不是录屏，所以画面稳定可复现、不卡不掉帧。页面定义 window.__seek(tMs) 可精确控制动画进度；未定义时自动定位 CSS 动画与 <video> 时间轴。**超过 15 秒或需要分段拼装时改用 render_storyboard。** 长视频会返回任务 id，用 get_render 轮询。",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -522,7 +522,7 @@ server.registerTool(
   {
     title: "分镜批量出片（多段渲染 + 自动拼接）",
     description:
-      "一次调用出长片：按 segments 逐个渲染，再 ffmpeg 拼接成一条 MP4。两种用法——①同一个页面续切：只给全局 page/html，各段只给 durationSec，第 N 段自动从前面累计时长处接着渲染；②多页拼装：每段各自给 page 或 html。每段可单独配 audioPath（有任一段带音轨时，其余段自动补等长静音以保持音轨一致）。长片会先返回 jobId，用 get_render 轮询。",
+      "【长片用这个】一次调用出整片：按 segments 逐个渲染，再 ffmpeg 拼接成一条 MP4；每段独立编码、单独失败可重试，天然避免客户端超时。两种用法——①同一个页面续切：只给全局 page/html，各段只给 durationSec，第 N 段自动从前面累计时长处接着渲染（不用写 startOffsetSec）；②多页拼装：每段各自给 page 或 html。每段可单独配 audioPath（有任一段带音轨时，其余段自动补等长静音以保持音轨一致）。长片会先返回 jobId，用 get_render 轮询。",
     inputSchema: {
       segments: z
         .array(
@@ -960,6 +960,117 @@ server.registerResource(
           "6. 配乐直接把音频绝对路径传给 `audioPath`，会混成单轨 MP4。",
           "7. 时长超过 15 秒时用 `waitSec` 小一点，先拿 jobId 再用 get_render 轮询。",
         ].join("\n"),
+      },
+    ],
+  }),
+);
+
+/* -------------------------------- 提示词模板 -------------------------------- */
+/* 客户端里输入 / 就能看到这些模板，避免每次手写调用参数 */
+
+server.registerPrompt(
+  "vertical_video",
+  {
+    title: "一句话出竖版视频（抖音/小红书）",
+    description: "把一段文字或一个想法做成 1080x1920 竖版短视频：先确认构图，再出片。",
+    argsSchema: {
+      topic: z.string().describe("视频要讲的内容，一两句话即可"),
+      seconds: z.string().optional().describe("期望时长（秒），默认 10"),
+    },
+  },
+  ({ topic, seconds }) => {
+    const sec = seconds ?? "10";
+    return {
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              `帮我做一个 ${sec} 秒的竖版短视频，主题：${topic}`,
+              "",
+              "按这个顺序做，不要跳步：",
+              "1. `check_dev_server` 确认 localhost:3000 在跑；没跑就提示我先 `npm run dev`，不要自己乱改项目。",
+              "2. 用 `render_still`（size=vertical）先出一帧关键画面给我看，我确认后再继续。",
+              "3. 用 `render_video` 出片：size=vertical、fps=30、durationSec=" +
+                sec +
+                "、waitSec=30。超时返回 jobId 就用 `get_render` 轮询，别重复提交。",
+              "4. 出片后告诉我成片绝对路径、分辨率、时长、体积。",
+              "",
+              "如果现有页面都不合适，用 `html` 参数写一段内联 HTML 动画（亮色背景、大字号、元素由时间纯函数推导），",
+              "不要为此新增 Next.js 路由，除非我明确说要长期复用。",
+            ].join("\n"),
+          },
+        },
+      ],
+    };
+  },
+);
+
+server.registerPrompt(
+  "storyboard_from_script",
+  {
+    title: "把文案拆成分镜一次出长片",
+    description: "给一段文案/解说词，自动拆成 3–8 段分镜，用 render_storyboard 一次渲染拼接。",
+    argsSchema: {
+      script: z.string().describe("文案或解说词，工具会按语义切段"),
+      page: z.string().optional().describe("要渲染的页面路由，如 /render/brief"),
+    },
+  },
+  ({ script, page }) => ({
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text: [
+            "把下面这段文案做成一条完整视频，用 `render_storyboard` 一次调用出片（不要一段一段调 render_video）。",
+            "",
+            "文案：",
+            script,
+            "",
+            page ? `页面：${page}` : "页面：先帮我从项目里找一个合适的 /render/* 路由；没有的话用内联 html 写。",
+            "",
+            "分镜规则：",
+            "- 按语义切成 3–8 段，每段 3–8 秒，总时长不超过 60 秒；",
+            "- 每段都写 note（中文，说明这段画面在讲什么），方便我核对；",
+            "- 同一页面时就只在顶层给一次 page，各段只给 durationSec，让第 N 段自动接着渲染；",
+            "- 先把分镜表和预计总时长发我看，我同意再真正调用工具。",
+            "",
+            "调用后用 get_render 轮询，完成后报成片路径与总时长。",
+          ].join("\n"),
+        },
+      },
+    ],
+  }),
+);
+
+server.registerPrompt(
+  "quick_motion_html",
+  {
+    title: "不改项目，用内联 HTML 快速出动画片",
+    description: "纯提示词出片：让智能体现场写一段 HTML 动画并渲染，适合试效果、做片头尾板。",
+    argsSchema: {
+      idea: z.string().describe("想要什么画面，一句话"),
+    },
+  },
+  ({ idea }) => ({
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text: [
+            `用内联 HTML 做一个动画短片：${idea}`,
+            "",
+            "要求：",
+            "- 直接调用 `render_video` 并传 `html` 参数，不要去改 Next.js 项目里的文件；",
+            "- 单个 HTML 文件、内联 CSS、不引外部资源（字体用系统字体，图标用字符或 CSS 画）；",
+            "- 动画必须由时间纯函数推导：用 CSS @keyframes 或 `window.__seek(tMs)` 直接改样式，",
+            "  禁止 setTimeout/随机数驱动画面，否则逐帧截图会闪；",
+            "- 先渲染一帧（atSec 取等价参数）给我看，再出 6–10 秒成片。",
+          ].join("\n"),
+        },
       },
     ],
   }),

@@ -28,6 +28,16 @@
 | `get_render` | 按 `jobId` 查进度 / 取成片 |
 | `list_renders` | 列出输出目录里的成片与静帧 |
 
+### 提示词模板（客户端里打 `/` 就有）
+
+| 模板 | 用途 | 参数 |
+| --- | --- | --- |
+| `vertical_video` | 一句话出竖版短视频，自动走「静帧确认 → 出片」 | `topic`、`seconds` |
+| `storyboard_from_script` | 文案自动拆分镜，一次调用出长片 | `script`、`page` |
+| `quick_motion_html` | 不改项目，现场写 HTML 动画出片 | `idea` |
+
+模板的作用是把「先静帧确认、别乱改项目、超时用 jobId 轮询」这些约定固化给智能体，省掉一遍遍口头叮嘱。客户端的 `/` 菜单里看不到时，照 [docs/mcp-usage.md](docs/mcp-usage.md) 第三节的句子直接粘一样管用。
+
 ### 分镜批量 `render_storyboard`
 
 两种用法：
@@ -184,6 +194,8 @@ powershell -File scripts\render-brief.ps1              # 全链路（-Force 重�
 
 Cursor 同一份 JSON 结构，写进 `%USERPROFILE%\.cursor\mcp.json` 的 `mcpServers` 里即可（已在本机配好）。
 
+三端配置差异、该调哪个工具的判断表、可直接粘贴的提示词、分镜 JSON 与内联 HTML 模板、报错对照表：**[docs/mcp-usage.md](docs/mcp-usage.md)**。
+
 长视频记得给客户端留足超时，例如 Claude Code：`$env:MCP_TIMEOUT=120000`。服务端另有 `waitSec` 兜底，超时会先返回 `jobId`。
 
 ## 环境变量
@@ -242,7 +254,9 @@ mcp-video/
 ├── test/
 │   ├── e2e.mjs      stdio 全链路自测（需 Next.js 在跑）
 │   ├── ci-smoke.mjs CI 用冒烟（内联 HTML，不依赖站点）
+│   ├── prompts-smoke.mjs     提示词模板冒烟
 │   └── bench*.mjs   性能基准
+├── examples/        inline-motion.html、storyboard-30s.json（可直接跑）
 ├── .github/workflows/  ci.yml、e2e.yml
 ├── renders/         成片输出
 └── dist/            编译产物（MCP 入口）
