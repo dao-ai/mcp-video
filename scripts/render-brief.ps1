@@ -18,6 +18,11 @@
 # 退出码：0 成功或已出过片；3 缺日报；4 渲染失败；5 依赖缺失
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 默认用 OEM 代码页解码子进程输出，中文会变乱码（璋锋瓕…），这里强制 UTF-8
+try {
+  [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+  $OutputEncoding = [Console]::OutputEncoding
+} catch { }
 $ProjectDir = 'E:\ai\mcp-video'
 $NextDir = 'E:\ai\mcp-video\site'
 $OutputDir = Join-Path $ProjectDir 'renders'
@@ -170,16 +175,40 @@ try {
   } elseif (-not $NoBgm) {
     Write-Log "BGM 文件缺失（$bgmPath），本次不垫乐"
   }
+  # 2.5 预热页面：刚拉起的 dev server 首次访问要现编译，不预热的话
+  # `--duration auto` 会读不到 window.__meta.durationSec 直接退出码 3
+  $warmUrl = "http://localhost:3000$PagePath"
+  for ($w = 1; $w -le 10; $w++) {
+    try {
+      $null = Invoke-WebRequest -Uri $warmUrl -UseBasicParsing -TimeoutSec 30
+      Write-Log "页面已预热（$warmUrl）"
+      break
+    } catch {
+      if ($w -eq 10) { Write-Log "预热 10 次仍未成功，继续尝试出片" } else { Start-Sleep -Seconds 3 }
+    }
+  }
+  Start-Sleep -Seconds 2
+
   Push-Location $ProjectDir
   $oldEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
-  try {
-    & $node @renderArgs 1> $jsonOut 2> $errOut
-    $code = $LASTEXITCODE
-  } finally {
-    $ErrorActionPreference = $oldEap
-    Pop-Location
-  }
+  $attempt = 0
+  do {
+    $attempt++
+    try {
+      & $node @renderArgs 1> $jsonOut 2> $errOut
+      $code = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = 'Continue'
+    }
+    if ($code -eq 3 -and $attempt -lt 3) {
+      Write-Log "渲染退出码 3（页面时钟未就绪），10 秒后重试（第 $attempt 次）"
+      Start-Sleep -Seconds 10
+      try { $null = Invoke-WebRequest -Uri $warmUrl -UseBasicParsing -TimeoutSec 30 } catch { }
+    }
+  } while ($code -eq 3 -and $attempt -lt 3)
+  $ErrorActionPreference = $oldEap
+  Pop-Location
   $renderOut = if (Test-Path $jsonOut) { Get-Content $jsonOut -Raw -Encoding UTF8 } else { '' }
   Write-Log "渲染退出码 $code"
   if ($code -ne 0) {
