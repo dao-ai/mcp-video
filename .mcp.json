@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "nextjs-video": {
+      "command": "node",
+      "args": ["E:\\ai\\mcp-video\\dist\\index.js"],
+      "env": {
+        "VIDEO_MCP_BASE_URL": "http://localhost:3000",
+        "VIDEO_MCP_OUTPUT_DIR": "E:\\ai\\mcp-video\\renders"
+      }
+    }
+  }
+}
