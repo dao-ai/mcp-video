@@ -281,7 +281,7 @@ async function runCli(command: "render" | "still", argv: string[]): Promise<numb
 /* -------------------------------- MCP 服务 -------------------------------- */
 
 const server = new McpServer(
-  { name: "nextjs-video-mcp", version: VERSION },
+  { name: "mcp-video", version: VERSION },
   {
     instructions: [
       "把 Next.js 页面渲染成 MP4 的服务。出片流程固定为三步：",
@@ -462,7 +462,7 @@ server.registerTool(
           bgmVolume: args.bgmVolume,
         });
         console.error(
-          `[nextjs-video-mcp] ${id} 采集 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s，编码 ${((Date.now() - startedAt - captureMs) / 1000).toFixed(1)}s`,
+          `[mcp-video] ${id} 采集 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s，编码 ${((Date.now() - startedAt - captureMs) / 1000).toFixed(1)}s`,
         );
         const info = await probeVideo(outputPath);
         job.frames = captureResult.frames;
@@ -470,7 +470,7 @@ server.registerTool(
         job.elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
         job.status = "done";
         if (!args.keepFrames) await fs.rm(framesDir, { recursive: true, force: true });
-        else console.error(`[nextjs-video-mcp] 中间帧保留在 ${framesDir}`);
+        else console.error(`[mcp-video] 中间帧保留在 ${framesDir}`);
       } catch (err) {
         job.status = "error";
         job.error = err instanceof Error ? err.message : String(err);
@@ -691,7 +691,7 @@ server.registerTool(
         job.elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
         job.status = "done";
         console.error(
-          `[nextjs-video-mcp] ${id} ${totalSegments} 段 / ${job.frames} 帧，总耗时 ${job.elapsedSec}s`,
+          `[mcp-video] ${id} ${totalSegments} 段 / ${job.frames} 帧，总耗时 ${job.elapsedSec}s`,
         );
         if (!args.keepFrames) await fs.rm(workRoot, { recursive: true, force: true });
       } catch (err) {
@@ -938,7 +938,7 @@ server.registerTool(
 /** 让智能体知道出片约定，不用每次翻文档 */
 server.registerResource(
   "render-guide",
-  "nextjs-video://guide",
+  "mcp-video://guide",
   {
     title: "出片约定与动画时钟",
     description: "怎么写出可在 MCP 里精确出片的 Next.js 页面",
@@ -1089,7 +1089,7 @@ async function main() {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     process.stdout.write(
       [
-        "nextjs-video-mcp —— 把 Next.js 页面渲染成 MP4 的 MCP 服务",
+        "mcp-video —— 把 Next.js 页面渲染成 MP4 的 MCP 服务",
         "",
         "用法：",
         "  node dist/index.js                （stdio 传输，供 Claude Code / Cursor 调用）",
@@ -1101,7 +1101,7 @@ async function main() {
         "环境变量：",
         "  VIDEO_MCP_BASE_URL    Next.js 服务地址，默认 http://localhost:3000",
         "  VIDEO_MCP_OUTPUT_DIR  成片输出目录，默认 ./renders",
-        "  VIDEO_MCP_WORK_DIR    临时帧目录，默认 系统临时目录/nextjs-video-mcp",
+        "  VIDEO_MCP_WORK_DIR    临时帧目录，默认 系统临时目录/mcp-video",
         "  CHROME_PATH           浏览器可执行文件，默认自动探测 Chrome/Edge",
         "  FFMPEG_PATH           ffmpeg 路径，默认走 PATH",
       ].join("\n") + "\n",
@@ -1111,10 +1111,10 @@ async function main() {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error(`[nextjs-video-mcp] v${VERSION} 已就绪（stdio）`);
+  console.error(`[mcp-video] v${VERSION} 已就绪（stdio）`);
 }
 
 main().catch((err) => {
-  console.error("[nextjs-video-mcp] 启动失败：", err);
+  console.error("[mcp-video] 启动失败：", err);
   process.exit(1);
 });

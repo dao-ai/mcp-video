@@ -1,11 +1,11 @@
 {
-  "name": "nextjs-video-mcp",
+  "name": "mcp-video",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "MCP server that renders Next.js pages into MP4 videos (frame-accurate, Playwright + ffmpeg)",
   "bin": {
-    "nextjs-video-mcp": "dist/index.js"
+    "mcp-video": "dist/index.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

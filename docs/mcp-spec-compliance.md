@@ -14,7 +14,7 @@
 ```json
 {"result":{"protocolVersion":"2025-11-25",
  "capabilities":{"tools":{"listChanged":true},"resources":{"listChanged":true}},
- "serverInfo":{"name":"nextjs-video-mcp","version":"0.1.0"}},"jsonrpc":"2.0","id":1}
+ "serverInfo":{"name":"mcp-video","version":"0.1.0"}},"jsonrpc":"2.0","id":1}
 ```
 
 按 2025-11-25 这条基线判断：**握手、能力声明、工具/资源清单、stdout 纯净度全部合格；progress token、annotations、`outputSchema`、错误返回、`instructions` 五项已于 2026-12-18 全部处理并逐项实测通过，本服务当前无可查的合规缺口。**
@@ -34,7 +34,7 @@
 | 5 | `inputSchema` | 必须是 `type: "object"` 的 JSON Schema | 均由 zod 生成，`type: object` + `properties` | 通过 |
 | 6 | 工具错误 | 应返回 `isError: true` 的结果而非协议错误 | 显式分支返回 `isError`；抛异常由 SDK 兜底转成 `isError` 结果 | 通过（见 P2-1） |
 | 7 | `resource_link` 结果 | 需 `uri`/`name`，可选 `mimeType`/`title`/`description` | 成片与静帧均返回，字段完整 | 通过 |
-| 8 | 资源定义 | 需 `uri`/`name`，可带 `mimeType` | `nextjs-video://guide` 字段齐全 | 通过 |
+| 8 | 资源定义 | 需 `uri`/`name`，可带 `mimeType` | `mcp-video://guide` 字段齐全 | 通过 |
 | 9 | 进度通知 | **只能引用请求 `_meta.progressToken` 提供的 token**，且 `progress` 必须递增 | 已改为读 `extra._meta.progressToken`，无 token 不发 | 已修复 |
 | 10 | 工具 `annotations` | 可选；客户端做安全判断时须视为不可信（除非服务端可信） | 5 个工具均已声明 hints | 已补 |
 | 11 | `outputSchema` | 可选；声明了就必须同时给 `structuredContent` | `get_render` 已声明，三个状态分支均返回结构化结果 | 已补 |

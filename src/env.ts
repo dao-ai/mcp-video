@@ -43,7 +43,7 @@ export function resolveOutputDir(): string {
 
 export function resolveWorkDir(): string {
   const dir =
-    process.env.VIDEO_MCP_WORK_DIR || path.join(os.tmpdir(), "nextjs-video-mcp");
+    process.env.VIDEO_MCP_WORK_DIR || path.join(os.tmpdir(), "mcp-video");
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }

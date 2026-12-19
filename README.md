@@ -1,4 +1,4 @@
-# nextjs-video-mcp
+# mcp-video
 
 ![CI](https://github.com/dao-ai/mcp-video/actions/workflows/ci.yml/badge.svg)
 
@@ -161,7 +161,7 @@ node dist/index.js still  --page /render/demo --at 1.5 --name cover     # 出静
 ```json
 {
   "mcpServers": {
-    "nextjs-video": {
+    "mcp-video": {
       "command": "node",
       "args": ["E:\\ai\\mcp-video\\dist\\index.js"],
       "env": {

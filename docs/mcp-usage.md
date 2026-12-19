@@ -11,7 +11,7 @@
 ```json
 {
   "mcpServers": {
-    "nextjs-video": {
+    "mcp-video": {
       "command": "node",
       "args": ["E:\\ai\\mcp-video\\dist\\index.js"],
       "env": {
@@ -149,7 +149,7 @@ npm run site         # 画布常驻 3000，另开一个窗口挂着
 `openclaw mcp add` 会在保存前先探测一遍服务。路径用正斜杠，省掉 Windows 反斜杠在 JSON 里的双写：
 
 ```powershell
-openclaw mcp add nextjs-video `
+openclaw mcp add mcp-video `
   --command node `
   --arg E:/ai/mcp-video/dist/index.js `
   --env VIDEO_MCP_BASE_URL=http://localhost:3000 `
@@ -164,7 +164,7 @@ openclaw mcp add nextjs-video `
 {
   "mcp": {
     "servers": {
-      "nextjs-video": {
+      "mcp-video": {
         "command": "node",
         "args": ["E:/ai/mcp-video/dist/index.js"],
         "cwd": "E:/ai/mcp-video",
@@ -185,12 +185,12 @@ openclaw mcp add nextjs-video `
 
 ### 方式三：Control UI
 
-设置 → MCP → Add server，名字 `nextjs-video`，传输选 **Stdio**，命令 `node E:/ai/mcp-video/dist/index.js`；保存后到页面下方的配置编辑器补 `env` 和超时。
+设置 → MCP → Add server，名字 `mcp-video`，传输选 **Stdio**，命令 `node E:/ai/mcp-video/dist/index.js`；保存后到页面下方的配置编辑器补 `env` 和超时。
 
 ### 验证
 
 ```powershell
-openclaw mcp doctor nextjs-video --probe   # 真开一次客户端会话，证明可达
+openclaw mcp doctor mcp-video --probe   # 真开一次客户端会话，证明可达
 openclaw mcp status --verbose              # Gateway 在跑时只能用这个看已存定义
 ```
 

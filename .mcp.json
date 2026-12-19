@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "nextjs-video": {
+    "mcp-video": {
       "command": "node",
       "args": ["E:\\ai\\mcp-video\\dist\\index.js"],
       "env": {

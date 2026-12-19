@@ -113,7 +113,7 @@ oc mcp list        # 应列出 codegraph / swarmvault
 ```bash
 systemctl --user stop openclaw-gateway
 
-oc mcp add nextjs-video \
+oc mcp add mcp-video \
   --command /usr/bin/node \
   --arg /home/wohugb/mcp-video/dist/index.js \
   --env VIDEO_MCP_BASE_URL=http://localhost:3000 \
@@ -122,7 +122,7 @@ oc mcp add nextjs-video \
   --cwd /home/wohugb/mcp-video \
   --timeout 180
 
-oc mcp doctor nextjs-video --probe      # 期望 nextjs-video: ok
+oc mcp doctor mcp-video --probe      # 期望 mcp-video: ok
 
 systemctl --user start openclaw-gateway
 ```
@@ -173,7 +173,7 @@ oc mcp reload              # 或 systemctl --user restart openclaw-gateway
 
 ```bash
 CHROME_PATH=/usr/bin/chromium node test/ci-smoke.mjs
-oc mcp doctor nextjs-video --probe
+oc mcp doctor mcp-video --probe
 ```
 
 ### 一条命令的更新（可挂进 cron / 定时任务）
@@ -190,7 +190,7 @@ cd ~/mcp-video && git pull --ff-only && npm ci && npm run build \
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| `openclaw mcp list` 里看不到 nextjs-video，但命令提示 Saved | 用的是 Windows 版 CLI，写到了 D 盘配置 | 改用 `oc`，确认 `which -a openclaw` |
+| `openclaw mcp list` 里看不到 mcp-video，但命令提示 Saved | 用的是 Windows 版 CLI，写到了 D 盘配置 | 改用 `oc`，确认 `which -a openclaw` |
 | `连不上 http://localhost:3000` | 画布单元没起 | `systemctl --user status mcp-video-site`，看 `~/.openclaw/logs/mcp-video-site.log` |
 | 中文变方块/豆腐块 | 缺 CJK 字体 | `sudo apt install fonts-noto-cjk` |
 | Chromium 启动失败 | 沙箱或缺少依赖 | 确认 `CHROME_PATH=/usr/bin/chromium`；必要时 `sudo apt install -y libnss3 libatk-bridge2.0-0 libgbm1` |
