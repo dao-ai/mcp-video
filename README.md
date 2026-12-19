@@ -8,6 +8,40 @@
 
 不是录屏：每一帧都把页面时钟拨到确定时刻再截图，所以**不卡、不掉帧、可复现**，同一份页面渲染两次结果完全一致。
 
+## 安装（npm）
+
+```bash
+npx @dao-ai/mcp-video            # 直接跑 MCP 服务（stdio）
+npm i -g @dao-ai/mcp-video       # 或全局装，拿到 mcp-video 命令
+```
+
+前提：本机有 **Chrome / Chromium** 和 **ffmpeg**（服务不下载浏览器，用你系统里的）。
+
+客户端里加一条 stdio 配置即可（Claude Code 写进 `.mcp.json`，Cursor 写进 `~/.cursor/mcp.json`）：
+
+```json
+{
+  "mcpServers": {
+    "mcp-video": {
+      "command": "npx",
+      "args": ["-y", "@dao-ai/mcp-video"],
+      "env": {
+        "VIDEO_MCP_OUTPUT_DIR": "/path/to/renders"
+      }
+    }
+  }
+}
+```
+
+不想跑 Next.js 项目时，`render_video` 直接传 `html` 就能出片；要完整画布，把包里的 `site/` 拷出来 `npm install && npm run dev`。
+
+不想走 MCP 时也有命令行：
+
+```bash
+npx @dao-ai/mcp-video render --page /render/demo --duration 8 --size vertical --name demo
+npx @dao-ai/mcp-video still  --page /render/demo --at 1.5 --name cover
+```
+
 ## 工作原理
 
 ```

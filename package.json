@@ -1,16 +1,55 @@
 {
-  "name": "mcp-video",
+  "name": "@dao-ai/mcp-video",
   "version": "0.1.0",
-  "private": true,
+  "description": "MCP server that renders Next.js pages (or inline HTML) into frame-accurate MP4 videos with Playwright + ffmpeg",
   "type": "module",
-  "description": "MCP server that renders Next.js pages into MP4 videos (frame-accurate, Playwright + ffmpeg)",
+  "license": "MIT",
   "bin": {
     "mcp-video": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "site",
+    "examples",
+    "docs",
+    "README.md",
+    "LICENSE",
+    "!site/node_modules",
+    "!site/.next",
+    "!site/tsconfig.tsbuildinfo"
+  ],
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "video",
+    "mp4",
+    "nextjs",
+    "playwright",
+    "ffmpeg",
+    "render",
+    "storyboard",
+    "agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dao-ai/mcp-video.git"
+  },
+  "homepage": "https://github.com/dao-ai/mcp-video#readme",
+  "bugs": {
+    "url": "https://github.com/dao-ai/mcp-video/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "dev": "tsc -p tsconfig.json --watch",
+    "prepublishOnly": "npm run build",
     "e2e": "node test/e2e.mjs",
     "prompts": "node test/prompts-smoke.mjs",
     "example": "node scripts/example-inline.mjs",
@@ -18,9 +57,6 @@
     "site": "npm --prefix site run dev",
     "site:build": "npm --prefix site run build",
     "site:install": "npm --prefix site install"
-  },
-  "engines": {
-    "node": ">=20"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
