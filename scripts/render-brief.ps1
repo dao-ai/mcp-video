@@ -7,6 +7,7 @@
   [switch]$NoBgm,
   [switch]$NoPush,
   [switch]$NoPack,
+  [switch]$Douyin,
   [string]$TargetSec = '',
   [string]$BgmPath = '',
   [string]$BgmVolume = '0.25'
@@ -283,12 +284,49 @@ try {
       if ($packCode -eq 0 -and $pack.ok) {
         Write-Log ("发布包已生成：{0}" -f $pack.zip)
         Add-Content -Path $LockFile -Value ("pack`t{0}" -f $pack.zip) -Encoding UTF8
+        $packDir = $pack.dir
       } else {
         $tail = if (Test-Path $packErr) { (Get-Content $packErr -Tail 3 -Encoding UTF8) -join ' | ' } else { '' }
         Write-Log ("发布包生成失败（exit $packCode），不影响成片：$tail")
       }
     } catch {
       Write-Log ("发布包异常，不影响成片：" + $_.Exception.Message)
+    }
+  }
+
+  # 3.8 抖音开放平台发布（需要 client_key/client_secret 与 video.create.bind 权限，未配就跳过）
+  if ($Douyin) {
+    $tokenFile = Join-Path $ProjectDir 'config\douyin-token.json'
+    if (-not (Test-Path $tokenFile) -and -not ($env:DOUYIN_CLIENT_KEY -and $env:DOUYIN_CLIENT_SECRET)) {
+      Write-Log '抖音发布跳过：没有授权令牌（先跑 scripts\douyin-publish.mjs auth-url → auth --code）'
+    } elseif (-not $packDir -or -not (Test-Path $packDir)) {
+      Write-Log '抖音发布跳过：没有可用的发布包目录'
+    } else {
+      try {
+        $dyJson = Join-Path $LogDir 'brief-douyin-last.json'
+        $dyErr = Join-Path $LogDir 'brief-douyin-last.err.log'
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        Push-Location $ProjectDir
+        try {
+          & $node 'scripts\douyin-publish.mjs' 'upload' '--from-pack' $packDir 1> $dyJson 2> $dyErr
+          $dyCode = $LASTEXITCODE
+        } finally {
+          Pop-Location
+          $ErrorActionPreference = $oldEap
+        }
+        $dy = $null
+        try { $dy = Get-Content $dyJson -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
+        if ($dyCode -eq 0 -and $dy.ok) {
+          Write-Log ("抖音已发布：item_id {0}" -f $dy.itemId)
+          Add-Content -Path $LockFile -Value ("douyin`t{0}" -f $dy.itemId) -Encoding UTF8
+        } else {
+          $tail = if (Test-Path $dyErr) { (Get-Content $dyErr -Tail 3 -Encoding UTF8) -join ' | ' } else { "exit $dyCode" }
+          Write-Log ("抖音发布失败，不影响成片：$tail")
+        }
+      } catch {
+        Write-Log ("抖音发布异常，不影响成片：" + $_.Exception.Message)
+      }
     }
   }
 

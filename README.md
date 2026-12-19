@@ -161,6 +161,8 @@ powershell -File scripts\render-brief.ps1              # 全链路（-Force 重�
 
 抖音/视频号这类没接口的平台走「发布包」：`scripts/publish-pack.mjs` 生成 `publish/<date>-douyin/`（成片、封面、≤30 字标题、含话题标签的简介、上传说明）并压成同名 zip，流水线默认就出。想发 1 分钟以内的抖音版，加 `-TargetSec 55`。
 
+抖音自动发布走 `scripts/douyin-publish.mjs`（扫码授权 → `upload_video` → `create_video`），代码已就绪，**卡在开放平台「代替用户发布内容到抖音」权限审批**，申请步骤和接口细节见 [docs/douyin-publish.md](docs/douyin-publish.md)。凭据就位后给流水线加 `-Douyin` 即可全自动。
+
 ## 客户端配置
 
 项目根目录已有 `.mcp.json`（Claude Code 直接读）：

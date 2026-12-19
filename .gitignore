@@ -21,3 +21,6 @@ Thumbs.db
 .env.*
 
 /publish
+
+/config/douyin.json
+/config/douyin-token.json
