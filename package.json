@@ -18,7 +18,10 @@
     "brief": "node scripts/brief-json.mjs",
     "narrate": "node scripts/narrate.mjs",
     "brief:all": "node scripts/brief-json.mjs && node scripts/narrate.mjs",
-    "video:brief": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/render-brief.ps1"
+    "video:brief": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/render-brief.ps1",
+    "site": "npm --prefix site run dev",
+    "site:build": "npm --prefix site run build",
+    "site:install": "npm --prefix site install"
   },
   "engines": {
     "node": ">=20"

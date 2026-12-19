@@ -19,7 +19,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProjectDir = 'E:\ai\mcp-video'
-$NextDir = 'E:\ai\nextjs'
+$NextDir = 'E:\ai\mcp-video\site'
 $OutputDir = Join-Path $ProjectDir 'renders'
 $LogDir = Join-Path $ProjectDir 'logs'
 $LogFile = Join-Path $LogDir ("brief-video-{0}.log" -f (Get-Date -Format 'yyyyMMdd'))

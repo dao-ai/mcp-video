@@ -1102,7 +1102,7 @@ server.registerPrompt(
               "",
               "步骤：",
               "1. 先确认日报源存在：`E:\\ai\\ainews\\公众号\\<日期>-机枢日报.md`。不在就直接告诉我缺哪天的稿子，**不要编内容**。",
-              "2. 确认 http://localhost:3000 有响应（可以调 `check_dev_server` page=/render/brief）；没起就在 `E:\\ai\\nextjs` 跑 `npm run dev`，别自己改页面代码。",
+              "2. 确认 http://localhost:3000 有响应（可以调 `check_dev_server` page=/render/brief）；没起就在 `E:\\ai\\mcp-video` 跑 `npm run site`（画布在 site/ 子目录），别自己改页面代码。",
               "3. 执行：",
               "```",
               `powershell -NoProfile -ExecutionPolicy Bypass -File E:\\ai\\mcp-video\\scripts\\render-brief.ps1${date && date.trim() ? ` -Date ${date.trim()}` : ""}${t}${noPush}`,

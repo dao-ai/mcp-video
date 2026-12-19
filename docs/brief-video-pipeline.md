@@ -24,7 +24,7 @@
          ├─ scripts/narrate.mjs     edge-tts 合成旁白（每段一个 mp3）
          │     · 用真实音频时长反推每段镜头时长 → 写回 blocks[]（startSec / durationSec）
          │     · 每段补静音对齐后拼成整轨 data/narration-<date>.m4a
-         ├─ 确保 http://localhost:3000 在线（不在就拉起 E:\ai\nextjs 的 dev server）
+         ├─ 确保 http://localhost:3000 在线（不在就拉起 site 的 dev server）
          └─ node dist/index.js render --page /render/brief --duration auto --audio <旁白>
                └─ renders/brief-<date>-<时间戳>.mp4
 ```
@@ -53,7 +53,7 @@
 
 ## 二·七、竖版封面
 
-- 页面：`E:\ai\nextjs\src\app\render\cover\page.tsx`，纯静态一屏（无动画、无时间轴），读同一份 `data/brief-latest.json`，出 `1080x1920`。
+- 页面：`E:\ai\mcp-video\site\src\app\render\cover\page.tsx`，纯静态一屏（无动画、无时间轴），读同一份 `data/brief-latest.json`，出 `1080x1920`。
 - 版面顺序：品牌条 + 日期 → `AI 每日要闻` → 大标题（92px）→ 强调线 → 导语 → 01–05 五条小标题 → 「一句判断」引文 → 底部 `今日 5 条要闻 · N 秒听完` + 免责声明。
 - 不改用开场动画帧当封面，原因有三：那一帧底部带进度条和 `01 / 70s`、导语是被截断的 40 字（带省略号）、版面靠中偏下留白不均。封面页单独排版，导语和判断句都去了尾巴省略号。
 - 出图：`node dist/index.js still --page /render/cover --size vertical --name brief-<date>-cover`，1 次截图约 2 秒。
@@ -85,7 +85,7 @@
 
 ## 三、页面与画面
 
-- `E:\ai\nextjs\src\app\render\brief\page.tsx`：服务端组件，`await connection()` 后每次请求现读 `data/brief-latest.json`（Next 16 开了 `cacheComponents`，不能用 `export const dynamic`，动态边界必须走 Suspense + connection）。
+- `E:\ai\mcp-video\site\src\app\render\brief\page.tsx`：服务端组件，`await connection()` 后每次请求现读 `data/brief-latest.json`（Next 16 开了 `cacheComponents`，不能用 `export const dynamic`，动态边界必须走 Suspense + connection）。
 - `brief-scene.tsx`：客户端组件，暴露 `window.__seek(tMs)`，全部画面由 `t` 纯函数推导，无 setTimeout / Date.now / 随机数，所以能逐帧复现。取当前镜头用 `blocks` 的 `startSec/durationSec` 二分，进入动画在每段开头 0.28 内完成。
 - 镜头节奏（有旁白时由音频决定，下面是 5 条要闻的实测值，共 70s）：
 

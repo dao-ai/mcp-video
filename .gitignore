@@ -25,3 +25,7 @@ Thumbs.db
 /config/douyin.json
 /config/douyin-token.json
 /.cache
+
+/site/node_modules
+/site/.next
+/site/.env*

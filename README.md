@@ -127,19 +127,20 @@ export default function Page() {
 ## 快速开始
 
 ```powershell
-# 1. 编译 MCP 服务（改过 src 后都要重新 build）
+# 1. 装依赖 + 编译 MCP 服务（改过 src 后都要重新 build）
 cd E:\ai\mcp-video
 npm install
 npm run build
+npm run site:install        # 首次：装 site/ 里 Next.js 画布的依赖
 
-# 2. 另一个终端起 Next.js
-cd E:\ai\nextjs
-npm run dev
+# 2. 另一个终端起画布（3000 端口）
+npm run site
 
 # 3. 自测（真起一个 MCP 客户端，跑通全链路）
-cd E:\ai\mcp-video
 npm run e2e
 ```
+
+画布在 `site/`（Next.js 应用，`/render/brief`、`/render/cover`、`/render/demo`），渲染引擎是仓库根的 MCP。两者同一个仓库、两条命令，不再跨项目。
 
 成片默认在 `E:\ai\mcp-video\renders\`。
 
@@ -249,10 +250,8 @@ gh api repos/dao-ai/mcp-video/actions/runners --jq '.runners[]|{name,status}'
 
 ```
 mcp-video/
-├── src/
-│   ├── index.ts     MCP 工具定义、任务队列
-│   ├── render.ts    逐帧采集 + ffmpeg 编码 + 拼接
-│   └── env.ts       路径/浏览器探测
+├── src/             MCP 工具定义、任务队列、逐帧采集与编码
+├── site/            Next.js 画布（/render/brief、cover、demo），独立依赖
 ├── test/
 │   ├── e2e.mjs      stdio 全链路自测（需 Next.js 在跑）
 │   ├── ci-smoke.mjs CI 用冒烟（内联 HTML，不依赖站点）
