@@ -35,7 +35,7 @@
 | `vertical_video` | 一句话出竖版短视频，自动走「静帧确认 → 出片」 | `topic`、`seconds` |
 | `storyboard_from_script` | 文案自动拆分镜，一次调用出长片 | `script`、`page` |
 | `quick_motion_html` | 不改项目，现场写 HTML 动画出片 | `idea` |
-| `daily_brief_video` | 当天日报 → 出片 → 封面 → 飞书推送 → 发布包，一条命令跑完 | `date`、`targetSec`、`push` |
+| `daily_brief_video` | 转发到今天日报视频流水线（脚本在 `E:\ai\short-videos\brief-video`） | `date`、`targetSec`、`push` |
 
 模板的作用是把「先静帧确认、别乱改项目、超时用 jobId 轮询」这些约定固化给智能体，省掉一遍遍口头叮嘱。客户端的 `/` 菜单里看不到时，照 [docs/mcp-usage.md](docs/mcp-usage.md) 第三节的句子直接粘一样管用。
 
@@ -140,7 +140,7 @@ npm run site
 npm run e2e
 ```
 
-画布在 `site/`（Next.js 应用，`/render/brief`、`/render/cover`、`/render/demo`），渲染引擎是仓库根的 MCP。两者同一个仓库、两条命令，不再跨项目。
+画布在 `site/`（Next.js 应用，示例页 `/render/demo`），渲染引擎是仓库根的 MCP。日报专用的 `/render/brief`、`/render/cover` 已迁到 `E:\ai\short-videos\brief-video`，本项目只提供通用渲染能力。
 
 成片默认在 `E:\ai\mcp-video\renders\`。
 
@@ -149,32 +149,23 @@ npm run e2e
 MCP 是 stdio 服务，计划任务没有 MCP 客户端。所以同一份代码留了一条一次性命令：
 
 ```powershell
-node dist/index.js render --page /render/brief --duration auto --fps 30 --size vertical --name brief-2026-12-18
-node dist/index.js still  --page /render/brief --at 1.5 --name cover     # 出竖版封面图
+node dist/index.js render --page /render/demo --duration 8 --fps 30 --size vertical --name demo-2026-12-19
+node dist/index.js still  --page /render/demo --at 1.5 --name cover     # 出静帧
 ```
 
 `--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --wait-selector --workers --keep-frames`。`--bgm` 传一条音乐文件即可循环铺满全片，和 `--audio` 混成一条音轨（默认增益 0.25，约比人声低 12dB）。
 
-## 案例：机枢日报 → 竖版晨报视频
+## 曾经的内置案例：日报视频（已迁出）
 
-`scripts/brief-json.mjs` 把公众号日报 md 解析成镜头数据，`scripts/narrate.mjs` 用 edge-tts 合成旁白并用**真实音频时长反推每段镜头时长**，`src/app/render/brief/` 是配套场景页，`scripts/render-brief.ps1` 串起「解析 → 旁白 → 起 dev server → 出片 → 写锁 → 记日志」，已注册为每日 10:30 / 11:30 / 15:30 的 Windows 计划任务 `McpVideo-BriefVideo`。
+「机枢日报 → 竖版晨报视频」这条流水线（解析 md、edge-tts 旁白、`/render/brief` 场景页、封面、飞书推送、发布包、抖音授权）已经整体搬到 `E:\ai\short-videos\brief-video`，连同数据和计划任务。本项目不再保留相关脚本、页面和依赖，`daily_brief_video` 提示词只做转发。
+
+要用就在那边跑：
 
 ```powershell
-npm run brief            # 只解析 md
-npm run narrate          # 只做旁白（zh-CN-XiaoxiaoNeural，+10%）
-powershell -File scripts\render-brief.ps1              # 全链路（-Force 重出 / -DryRun 只解析 / -NoVoice 纯字卡 / -NoBgm 不垫乐 / -BgmVolume 0.25）
-npm run video:brief -- -Date 2026-12-19 -TargetSec 58  # 同一条流水线的 npm 入口（也可给 MCP 的 daily_brief_video 用）
+powershell -NoProfile -ExecutionPolicy Bypass -File E:\ai\short-videos\brief-video\scripts\render-brief.ps1
 ```
 
-实测 5 条要闻出 70.1s 成片（1080x1920、30fps、8.9MB、带旁白与垫乐），采集 2102 帧约 140ms/帧，全流程约 6 分钟，零 API 成本（edge-tts 免费）。设计取舍、镜头节奏、旁白对齐、配乐、封面、失败处理见 [docs/brief-video-pipeline.md](docs/brief-video-pipeline.md)。
-
-出片后还会自动截一张竖版封面（`/render/cover` 静态页，1080x1920），单独出：`node dist\index.js still --page /render/cover --size vertical --name brief-cover`。
-
-最后一步是推送：`scripts/push-brief.mjs` 用 `lark-cli` 发一条飞书视频消息（带封面），并把成片与封面归档到飞书云盘拿长期链接。默认发给本人，`BRIEF_PUSH_TO=oc_xxx` 换群，`-NoPush` 关掉。抖音没有接——本机开放 CLI 只有数据查询，没有发布接口。
-
-抖音/视频号这类没接口的平台走「发布包」：`scripts/publish-pack.mjs` 生成 `publish/<date>-douyin/`（成片、封面、≤30 字标题、含话题标签的简介、上传说明）并压成同名 zip，流水线默认就出。想发 1 分钟以内的抖音版，加 `-TargetSec 55`。
-
-抖音自动发布走 `scripts/douyin-publish.mjs`（扫码授权 → `upload_video` → `create_video`），代码已就绪，**卡在开放平台「代替用户发布内容到抖音」权限审批**，申请步骤和接口细节见 [docs/douyin-publish.md](docs/douyin-publish.md)。凭据就位后给流水线加 `-Douyin` 即可全自动。
+设计取舍、镜头节奏、旁白对齐、配乐、封面、失败处理见 `E:\ai\short-videos\brief-video\README.md`。
 
 ## 客户端配置
 
@@ -251,7 +242,7 @@ gh api repos/dao-ai/mcp-video/actions/runners --jq '.runners[]|{name,status}'
 ```
 mcp-video/
 ├── src/             MCP 工具定义、任务队列、逐帧采集与编码
-├── site/            Next.js 画布（/render/brief、cover、demo），独立依赖
+├── site/            Next.js 画布（示例页 /render/demo），独立依赖
 ├── test/
 │   ├── e2e.mjs      stdio 全链路自测（需 Next.js 在跑）
 │   ├── ci-smoke.mjs CI 用冒烟（内联 HTML，不依赖站点）

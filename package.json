@@ -15,10 +15,6 @@
     "prompts": "node test/prompts-smoke.mjs",
     "example": "node scripts/example-inline.mjs",
     "example:storyboard": "node test/example-storyboard.mjs",
-    "brief": "node scripts/brief-json.mjs",
-    "narrate": "node scripts/narrate.mjs",
-    "brief:all": "node scripts/brief-json.mjs && node scripts/narrate.mjs",
-    "video:brief": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/render-brief.ps1",
     "site": "npm --prefix site run dev",
     "site:build": "npm --prefix site run build",
     "site:install": "npm --prefix site install"
@@ -28,7 +24,6 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "msedge-tts": "^2.1.1",
     "playwright-core": "^1.66.0",
     "zod": "^4.6.7"
   },

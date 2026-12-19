@@ -357,6 +357,33 @@ export async function encodeFrames(opts: EncodeOptions): Promise<void> {
     }
   }
 
+  // 只有垫乐、没有旁白（纯字卡版）：bgm 是 -stream_loop -1 的无限输入，
+  // 不给 -shortest/-t 的话 ffmpeg 会一直补帧，输出无限增长（实测 500MB+ 还停不下来）。
+  if (opts.bgmPath && !opts.audioPath && !opts.silenceSec) {
+    const bgmVol = opts.bgmVolume ?? 0.25;
+    const fadeOut = opts.trimSec
+      ? `,afade=t=out:st=${Math.max(0, opts.trimSec - 2.5).toFixed(2)}:d=2.5`
+      : "";
+    args.push(
+      "-map",
+      "0:v:0",
+      "-filter_complex",
+      `[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${bgmVol},` +
+        `afade=t=in:st=0:d=1.5${fadeOut}[aout]`,
+      "-map",
+      "[aout]",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "192k",
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      "-shortest",
+    );
+  }
+
   if (opts.trimSec) {
     args.push("-t", String(opts.trimSec));
   }

@@ -48,14 +48,14 @@
 
 ## 三、提示词模板（客户端里打 `/` 就有）
 
-服务注册了 3 个 prompt，参数填完直接变成一段需求交给智能体：
+服务注册了 4 个 prompt，参数填完直接变成一段需求交给智能体：
 
 | 模板 | 用途 | 参数 |
 | --- | --- | --- |
 | `vertical_video` | 一句话出竖版短视频，自动走「静帧确认 → 出片」 | `topic`、`seconds` |
 | `storyboard_from_script` | 文案自动拆分镜，一次调用出长片 | `script`、`page` |
 | `quick_motion_html` | 不改项目，现场写 HTML 动画出片 | `idea` |
-| `daily_brief_video` | 当天日报 → 旁白 → 出片 → 封面 → 飞书推送 → 发布包，一条命令跑完 | `date`、`targetSec`、`push` |
+| `daily_brief_video` | 转发到日报视频流水线（脚本在 `E:\ai\short-videos\brief-video`） | `date`、`targetSec`、`push` |
 
 客户端不显示 prompts 时，直接把这句粘进去效果一样：
 
@@ -65,18 +65,17 @@
 出完告诉我路径、分辨率、时长、体积。
 ```
 
-### 晨报全链路（`daily_brief_video`）
+### 日报视频（`daily_brief_video`，流水线已迁出）
 
-模板最终只是让智能体跑下面这一条命令，你也可以自己在终端跑：
+模板只做转发：真正的脚本、页面、数据和计划任务都在 `E:\ai\short-videos\brief-video`。在那边跑：
 
 ```powershell
-cd E:\ai\mcp-video
-npm run video:brief                                   # 今天，默认推飞书
-npm run video:brief -- -Date 2026-12-19 -TargetSec 58 # 指定日期，压到 58 秒抖音版
-npm run video:brief -- -NoPush -NoPack                # 只出片，不推送不出包
+powershell -NoProfile -ExecutionPolicy Bypass -File E:\ai\short-videos\brief-video\scripts\render-brief.ps1                    # 今天，默认推飞书
+powershell ... -File ...\render-brief.ps1 -Date 2026-12-19 -TargetSec 58   # 指定日期，压到 58 秒抖音版
+powershell ... -File ...\render-brief.ps1 -NoPush -NoPack                  # 只出片，不推送不出包
 ```
 
-模板额外帮智能体记住了三件事：日报 md 不在就**不要编内容**、跑完要读日志和锁文件再报数字、退出码 3/4/5 分别对应日报缺失/环节出错/找不到 node。这几条以前每次都要人肉提醒。
+细节看 `E:\ai\short-videos\brief-video\README.md`：日报 md 缺失不编内容、跑完读日志与锁文件、退出码 3/4/5 的含义都在里面。
 
 ## 四、分镜批量：两种模式照抄
 
@@ -84,13 +83,13 @@ npm run video:brief -- -NoPush -NoPack                # 只出片，不推送不
 
 ```json
 {
-  "page": "/render/brief",
-  "name": "brief-2026-12-19",
+  "page": "/render/demo",
+  "name": "demo-30s",
   "segments": [
     { "durationSec": 4.2, "note": "开场标题" },
-    { "durationSec": 12.6, "note": "要闻一" },
-    { "durationSec": 11.8, "note": "要闻二" },
-    { "durationSec": 9.5, "note": "一句判断 + 尾板" }
+    { "durationSec": 12.6, "note": "第一段" },
+    { "durationSec": 11.8, "note": "第二段" },
+    { "durationSec": 9.5, "note": "尾板" }
   ]
 }
 ```
