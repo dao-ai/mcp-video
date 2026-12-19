@@ -23,7 +23,6 @@ const cases = [
   { name: "vertical_video", args: { topic: "AI 周报三件事", seconds: "12" } },
   { name: "storyboard_from_script", args: { script: "今天有三条 AI 新闻。第一条……", page: "/render/demo" } },
   { name: "quick_motion_html", args: { idea: "片头：标题从下往上滑入" } },
-  { name: "daily_brief_video", args: { date: "2026-12-19", targetSec: "58", push: "no" } },
 ];
 
 for (const c of cases) {

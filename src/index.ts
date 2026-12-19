@@ -1076,41 +1076,6 @@ server.registerPrompt(
   }),
 );
 
-server.registerPrompt(
-  "daily_brief_video",
-  {
-    title: "机枢日报 → 竖版晨报视频（转发到 brief-video 流水线）",
-    description: "日报视频流水线已迁到 E:\\ai\\short-videos\\brief-video，本模板只负责把命令转发过去。",
-    argsSchema: {
-      date: z.string().optional().describe("日期 yyyy-MM-dd，默认今天"),
-      targetSec: z.string().optional().describe("压到指定时长（秒），如抖音填 58；不填用自然语速"),
-      push: z.string().optional().describe("是否推送到飞书：yes / no，默认 yes"),
-    },
-  },
-  ({ date, targetSec, push }) => {
-    const d = date && date.trim() ? date.trim() : "今天（用当前日期）";
-    const t = targetSec && targetSec.trim() ? ` -TargetSec ${targetSec.trim()}` : "";
-    const noPush = push === "no" ? " -NoPush" : "";
-    return {
-      messages: [
-        {
-          role: "user",
-          content: {
-            type: "text",
-            text: [
-              `把 ${d} 的「机枢日报」做成竖版晨报视频。流水线不在本项目里，跑下面这一条命令就行，不要另写脚本：`,
-              "```",
-              `powershell -NoProfile -ExecutionPolicy Bypass -File E:\\ai\\short-videos\\brief-video\\scripts\\render-brief.ps1${date && date.trim() ? ` -Date ${date.trim()}` : ""}${t}${noPush}`,
-              "```",
-              "细节（页面、脚本、日志、失败码）看 `E:\\ai\\short-videos\\brief-video\\README.md` 和同目录 `AGENTS.md`；本项目只提供渲染引擎。",
-            ].join("\n"),
-          },
-        },
-      ],
-    };
-  },
-);
-
 async function main() {
   const sub = process.argv[2];
   if (sub === "render" || sub === "still") {

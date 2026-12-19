@@ -35,7 +35,6 @@
 | `vertical_video` | 一句话出竖版短视频，自动走「静帧确认 → 出片」 | `topic`、`seconds` |
 | `storyboard_from_script` | 文案自动拆分镜，一次调用出长片 | `script`、`page` |
 | `quick_motion_html` | 不改项目，现场写 HTML 动画出片 | `idea` |
-| `daily_brief_video` | 转发到今天日报视频流水线（脚本在 `E:\ai\short-videos\brief-video`） | `date`、`targetSec`、`push` |
 
 模板的作用是把「先静帧确认、别乱改项目、超时用 jobId 轮询」这些约定固化给智能体，省掉一遍遍口头叮嘱。客户端的 `/` 菜单里看不到时，照 [docs/mcp-usage.md](docs/mcp-usage.md) 第三节的句子直接粘一样管用。
 
@@ -140,7 +139,7 @@ npm run site
 npm run e2e
 ```
 
-画布在 `site/`（Next.js 应用，示例页 `/render/demo`），渲染引擎是仓库根的 MCP。日报专用的 `/render/brief`、`/render/cover` 已迁到 `E:\ai\short-videos\brief-video`，本项目只提供通用渲染能力。
+画布在 `site/`（Next.js 应用，示例页 `/render/demo`），渲染引擎是仓库根的 MCP，只提供通用渲染能力。
 
 成片默认在 `E:\ai\mcp-video\renders\`。
 
@@ -154,18 +153,6 @@ node dist/index.js still  --page /render/demo --at 1.5 --name cover     # 出静
 ```
 
 `--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --wait-selector --workers --keep-frames`。`--bgm` 传一条音乐文件即可循环铺满全片，和 `--audio` 混成一条音轨（默认增益 0.25，约比人声低 12dB）。
-
-## 曾经的内置案例：日报视频（已迁出）
-
-「机枢日报 → 竖版晨报视频」这条流水线（解析 md、edge-tts 旁白、`/render/brief` 场景页、封面、飞书推送、发布包、抖音授权）已经整体搬到 `E:\ai\short-videos\brief-video`，连同数据和计划任务。本项目不再保留相关脚本、页面和依赖，`daily_brief_video` 提示词只做转发。
-
-要用就在那边跑：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File E:\ai\short-videos\brief-video\scripts\render-brief.ps1
-```
-
-设计取舍、镜头节奏、旁白对齐、配乐、封面、失败处理见 `E:\ai\short-videos\brief-video\README.md`。
 
 ## 客户端配置
 

@@ -2,7 +2,7 @@
   "name": "mcp-video-site",
   "version": "0.1.0",
   "private": true,
-  "description": "MCP 出片用的 Next.js 画布：/render/brief、/render/cover、/render/demo",
+  "description": "MCP 出片用的 Next.js 画布：/render/demo",
   "scripts": {
     "dev": "next dev",
     "build": "next build",

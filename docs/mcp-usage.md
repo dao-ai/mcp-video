@@ -48,14 +48,13 @@
 
 ## 三、提示词模板（客户端里打 `/` 就有）
 
-服务注册了 4 个 prompt，参数填完直接变成一段需求交给智能体：
+服务注册了 3 个 prompt，参数填完直接变成一段需求交给智能体：
 
 | 模板 | 用途 | 参数 |
 | --- | --- | --- |
 | `vertical_video` | 一句话出竖版短视频，自动走「静帧确认 → 出片」 | `topic`、`seconds` |
 | `storyboard_from_script` | 文案自动拆分镜，一次调用出长片 | `script`、`page` |
 | `quick_motion_html` | 不改项目，现场写 HTML 动画出片 | `idea` |
-| `daily_brief_video` | 转发到日报视频流水线（脚本在 `E:\ai\short-videos\brief-video`） | `date`、`targetSec`、`push` |
 
 客户端不显示 prompts 时，直接把这句粘进去效果一样：
 
@@ -64,18 +63,6 @@
 先 render_still 出一帧给我确认构图，再 render_video 出片（size=vertical, fps=30）。
 出完告诉我路径、分辨率、时长、体积。
 ```
-
-### 日报视频（`daily_brief_video`，流水线已迁出）
-
-模板只做转发：真正的脚本、页面、数据和计划任务都在 `E:\ai\short-videos\brief-video`。在那边跑：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File E:\ai\short-videos\brief-video\scripts\render-brief.ps1                    # 今天，默认推飞书
-powershell ... -File ...\render-brief.ps1 -Date 2026-12-19 -TargetSec 58   # 指定日期，压到 58 秒抖音版
-powershell ... -File ...\render-brief.ps1 -NoPush -NoPack                  # 只出片，不推送不出包
-```
-
-细节看 `E:\ai\short-videos\brief-video\README.md`：日报 md 缺失不编内容、跑完读日志与锁文件、退出码 3/4/5 的含义都在里面。
 
 ## 四、分镜批量：两种模式照抄
 
@@ -121,7 +108,7 @@ powershell ... -File ...\render-brief.ps1 -NoPush -NoPack                  # 只
 ```html
 <!doctype html>
 <html><body style="margin:0;height:100vh;display:grid;place-items:center;background:#0b1020;color:#fff;font-family:system-ui">
-  <div id="t" style="font:800 140px/1.1 system-ui;letter-spacing:-.02em">AI 日报</div>
+  <div id="t" style="font:800 140px/1.1 system-ui;letter-spacing:-.02em">AI 速览</div>
   <style>
     @keyframes in { from { opacity:0; transform:translateY(60px) } to { opacity:1; transform:none } }
     #t { animation: in 1.2s cubic-bezier(.2,.8,.2,1) both }
