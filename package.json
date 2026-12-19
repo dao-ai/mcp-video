@@ -17,7 +17,8 @@
     "example:storyboard": "node test/example-storyboard.mjs",
     "brief": "node scripts/brief-json.mjs",
     "narrate": "node scripts/narrate.mjs",
-    "brief:all": "node scripts/brief-json.mjs && node scripts/narrate.mjs"
+    "brief:all": "node scripts/brief-json.mjs && node scripts/narrate.mjs",
+    "video:brief": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/render-brief.ps1"
   },
   "engines": {
     "node": ">=20"

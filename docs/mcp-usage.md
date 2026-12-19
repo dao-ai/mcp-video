@@ -55,6 +55,7 @@
 | `vertical_video` | 一句话出竖版短视频，自动走「静帧确认 → 出片」 | `topic`、`seconds` |
 | `storyboard_from_script` | 文案自动拆分镜，一次调用出长片 | `script`、`page` |
 | `quick_motion_html` | 不改项目，现场写 HTML 动画出片 | `idea` |
+| `daily_brief_video` | 当天日报 → 旁白 → 出片 → 封面 → 飞书推送 → 发布包，一条命令跑完 | `date`、`targetSec`、`push` |
 
 客户端不显示 prompts 时，直接把这句粘进去效果一样：
 
@@ -63,6 +64,19 @@
 先 render_still 出一帧给我确认构图，再 render_video 出片（size=vertical, fps=30）。
 出完告诉我路径、分辨率、时长、体积。
 ```
+
+### 晨报全链路（`daily_brief_video`）
+
+模板最终只是让智能体跑下面这一条命令，你也可以自己在终端跑：
+
+```powershell
+cd E:\ai\mcp-video
+npm run video:brief                                   # 今天，默认推飞书
+npm run video:brief -- -Date 2026-12-19 -TargetSec 58 # 指定日期，压到 58 秒抖音版
+npm run video:brief -- -NoPush -NoPack                # 只出片，不推送不出包
+```
+
+模板额外帮智能体记住了三件事：日报 md 不在就**不要编内容**、跑完要读日志和锁文件再报数字、退出码 3/4/5 分别对应日报缺失/环节出错/找不到 node。这几条以前每次都要人肉提醒。
 
 ## 四、分镜批量：两种模式照抄
 

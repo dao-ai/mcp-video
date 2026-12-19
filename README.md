@@ -35,6 +35,7 @@
 | `vertical_video` | 一句话出竖版短视频，自动走「静帧确认 → 出片」 | `topic`、`seconds` |
 | `storyboard_from_script` | 文案自动拆分镜，一次调用出长片 | `script`、`page` |
 | `quick_motion_html` | 不改项目，现场写 HTML 动画出片 | `idea` |
+| `daily_brief_video` | 当天日报 → 出片 → 封面 → 飞书推送 → 发布包，一条命令跑完 | `date`、`targetSec`、`push` |
 
 模板的作用是把「先静帧确认、别乱改项目、超时用 jobId 轮询」这些约定固化给智能体，省掉一遍遍口头叮嘱。客户端的 `/` 菜单里看不到时，照 [docs/mcp-usage.md](docs/mcp-usage.md) 第三节的句子直接粘一样管用。
 
@@ -161,6 +162,7 @@ node dist/index.js still  --page /render/brief --at 1.5 --name cover     # 出�
 npm run brief            # 只解析 md
 npm run narrate          # 只做旁白（zh-CN-XiaoxiaoNeural，+10%）
 powershell -File scripts\render-brief.ps1              # 全链路（-Force 重出 / -DryRun 只解析 / -NoVoice 纯字卡 / -NoBgm 不垫乐 / -BgmVolume 0.25）
+npm run video:brief -- -Date 2026-12-19 -TargetSec 58  # 同一条流水线的 npm 入口（也可给 MCP 的 daily_brief_video 用）
 ```
 
 实测 5 条要闻出 70.1s 成片（1080x1920、30fps、8.9MB、带旁白与垫乐），采集 2102 帧约 140ms/帧，全流程约 6 分钟，零 API 成本（edge-tts 免费）。设计取舍、镜头节奏、旁白对齐、配乐、封面、失败处理见 [docs/brief-video-pipeline.md](docs/brief-video-pipeline.md)。

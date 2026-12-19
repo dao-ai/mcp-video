@@ -1076,6 +1076,50 @@ server.registerPrompt(
   }),
 );
 
+server.registerPrompt(
+  "daily_brief_video",
+  {
+    title: "机枢日报 → 竖版晨报视频（一句话跑全链路）",
+    description: "解析当天日报、合成旁白、起服务、出片、截封面、推飞书、出发布包，一条命令跑完。",
+    argsSchema: {
+      date: z.string().optional().describe("日期 yyyy-MM-dd，默认今天"),
+      targetSec: z.string().optional().describe("压到指定时长（秒），如抖音填 58；不填用自然语速"),
+      push: z.string().optional().describe("是否推送到飞书：yes / no，默认 yes"),
+    },
+  },
+  ({ date, targetSec, push }) => {
+    const d = date && date.trim() ? date.trim() : "今天（用当前日期）";
+    const t = targetSec && targetSec.trim() ? ` -TargetSec ${targetSec.trim()}` : "";
+    const noPush = push === "no" ? " -NoPush" : "";
+    return {
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              `把 ${d} 的「机枢日报」做成竖版晨报视频，走现成的流水线，不要自己另写脚本。`,
+              "",
+              "步骤：",
+              "1. 先确认日报源存在：`E:\\ai\\ainews\\公众号\\<日期>-机枢日报.md`。不在就直接告诉我缺哪天的稿子，**不要编内容**。",
+              "2. 确认 http://localhost:3000 有响应（可以调 `check_dev_server` page=/render/brief）；没起就在 `E:\\ai\\nextjs` 跑 `npm run dev`，别自己改页面代码。",
+              "3. 执行：",
+              "```",
+              `powershell -NoProfile -ExecutionPolicy Bypass -File E:\\ai\\mcp-video\\scripts\\render-brief.ps1${date && date.trim() ? ` -Date ${date.trim()}` : ""}${t}${noPush}`,
+              "```",
+              "   全链路约 5–6 分钟（解析 → 旁白 → 渲染 → 封面 → 推送 → 发布包），耐心等它跑完，不要中途重复执行。",
+              "4. 跑完读三样东西再汇报：`logs\\brief-video-<yyyyMMdd>.log` 结尾、锁文件 `logs\\.brief-video-<date>.done` 的每一行、`renders\\` 里当天最新的 mp4 与 cover png。",
+              "5. 汇报格式：成片绝对路径 + 分辨率/帧率/时长/体积、封面路径、发布包目录、飞书推送是否成功。数值都要来自文件或 ffprobe 实测，别估算。",
+              "",
+              "失败定位（脚本退出码）：3 = 日报 md 不存在；4 = 解析/旁白/渲染环节出错（看日志里最后一个 ⚠ 或 ❌）；5 = 找不到 node.exe；其它非 0 先看日志再决定，不要盲目重跑。",
+            ].join("\n"),
+          },
+        },
+      ],
+    };
+  },
+);
+
 async function main() {
   const sub = process.argv[2];
   if (sub === "render" || sub === "still") {
