@@ -453,6 +453,127 @@ export async function muxAudio(opts: {
   if (code !== 0) throw new Error(`混音失败（exit ${code}）：${stderr.slice(-2000)}`);
 }
 
+/** 可用的转场类型（ffmpeg xfade 的子集，按"看起来不奇怪"挑的） */
+export const TRANSITION_TYPES = [
+  "fade",
+  "dissolve",
+  "fadeblack",
+  "fadewhite",
+  "slideleft",
+  "slideright",
+  "slideup",
+  "slidedown",
+  "wipeleft",
+  "circleopen",
+  "pixelize",
+  "zoomin",
+  "hblur",
+  "smoothleft",
+] as const;
+
+export type TransitionType = (typeof TRANSITION_TYPES)[number];
+
+/**
+ * 带转场的分段拼接：视频用 xfade 链式叠加，音频用 acrossfade 同步交叉淡化。
+ *
+ * 关键点：
+ * - 每段先归一到同尺寸/同像素格式/同时间基，否则 xfade 会直接报错；
+ * - 总时长 = Σ段长 − (段数−1) × 转场时长，offset 按已合并时长递推；
+ * - 有音轨时视频链与音频链都必须建，最后分别 map，否则音画会错位。
+ */
+export async function concatWithTransition(opts: {
+  segments: { path: string; durationSec: number }[];
+  outputPath: string;
+  transition: TransitionType;
+  transitionSec: number;
+  hasAudio: boolean;
+  fps?: number;
+  crf?: number;
+}): Promise<void> {
+  const { segments, transition } = opts;
+  if (segments.length < 2) {
+    throw new Error("转场拼接至少需要 2 段。");
+  }
+
+  const shortest = Math.min(...segments.map((s) => s.durationSec));
+  const d = Math.min(opts.transitionSec, Math.max(0.1, shortest * 0.8));
+  if (d <= 0) throw new Error("转场时长必须大于 0。");
+
+  const inputs: string[] = [];
+  for (const seg of segments) inputs.push("-i", seg.path);
+
+  const filters: string[] = [];
+  const fps = opts.fps ?? 30;
+
+  // ① 归一化每一段的视频
+  segments.forEach((_, i) => {
+    filters.push(
+      `[${i}:v]settb=AVTB,fps=${fps},format=yuv420p,scale=trunc(iw/2)*2:trunc(ih/2)*2[v${i}]`,
+    );
+  });
+
+  // ② 链式 xfade：offset 用"已合并时长 − 转场时长"递推
+  let mergedDur = segments[0].durationSec;
+  let lastV = "[v0]";
+  for (let i = 1; i < segments.length; i += 1) {
+    const offset = Math.max(0, mergedDur - d);
+    const out = i === segments.length - 1 ? "[vout]" : `[vx${i}]`;
+    filters.push(
+      `${lastV}[v${i}]xfade=transition=${transition}:duration=${d.toFixed(3)}:offset=${offset.toFixed(3)}${out}`,
+    );
+    lastV = out;
+    mergedDur = mergedDur + segments[i].durationSec - d;
+  }
+
+  // ③ 音频链：acrossfade 与 xfade 用同样的转场时长，保证音画同步
+  let lastA: string | undefined;
+  if (opts.hasAudio) {
+    segments.forEach((_, i) => {
+      filters.push(`[${i}:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=N/SR/TB[a${i}]`);
+    });
+    lastA = "[a0]";
+    for (let i = 1; i < segments.length; i += 1) {
+      const out = i === segments.length - 1 ? "[aout]" : `[ax${i}]`;
+      filters.push(`${lastA}[a${i}]acrossfade=d=${d.toFixed(3)}:c1=tri:c2=tri${out}`);
+      lastA = out;
+    }
+  }
+
+  const args = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    ...inputs,
+    "-filter_complex",
+    filters.join(";"),
+    "-map",
+    "[vout]",
+  ];
+  if (opts.hasAudio) args.push("-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2");
+  args.push(
+    "-c:v",
+    "libx264",
+    "-preset",
+    "medium",
+    "-crf",
+    String(opts.crf ?? 18),
+    "-pix_fmt",
+    "yuv420p",
+    "-movflags",
+    "+faststart",
+    opts.outputPath,
+  );
+
+  const { code, stderr } = await run(resolveFfmpegPath(), args);
+  if (code !== 0) {
+    throw new Error(
+      `转场拼接失败（transition=${transition}, ${d.toFixed(2)}s，exit ${code}）：${stderr.slice(-1500)}\n` +
+        `常见原因：转场时长接近甚至超过最短分段；分段分辨率/帧率不一致。`,
+    );
+  }
+}
+
 /** 分段拼接：优先无损 copy，失败则重编码 */
 export async function concatSegments(opts: {
   segments: string[];

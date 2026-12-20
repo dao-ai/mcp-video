@@ -10,12 +10,15 @@ import {
   captureFrames,
   captureStill,
   concatSegments,
+  concatWithTransition,
   encodeFrames,
   extractFrame,
   muxAudio,
   probePageDuration,
   probeVideo,
+  TRANSITION_TYPES,
   type CaptureOptions,
+  type TransitionType,
 } from "./render.js";
 import { prepareSubtitleFile, subtitleFileName } from "./subtitles.js";
 import { resolveBaseUrl, resolveOutputDir, resolveWorkDir, slugify } from "./env.js";
@@ -769,6 +772,18 @@ server.registerTool(
       subtitlesPath: z.string().optional().describe("整片字幕文件绝对路径（.srt/.vtt/.ass）"),
       subtitleFont: z.string().optional().describe("字幕字体名，默认按系统挑中文字体"),
       workers: z.number().int().min(1).max(4).optional().describe("每段并行采集页面数，默认 1"),
+      transition: z
+        .enum(["none", ...TRANSITION_TYPES])
+        .optional()
+        .describe(
+          "段与段之间的转场，默认 none（硬切）。fade 最稳；fadeblack/fadewhite 适合章节切换；slide*/wipe* 适合同主题快切。会重编码一次全片，比纯拼接慢。",
+        ),
+      transitionSec: z
+        .number()
+        .min(0.1)
+        .max(3)
+        .optional()
+        .describe("转场时长（秒），默认 0.6。总时长会按段数减少（每接一处少这么多）"),
       keepFrames: z.boolean().optional().describe("保留中间帧，默认 false"),
       waitSec: z.number().min(1).max(240).optional().describe("同步等待上限（秒），默认 40"),
     },
@@ -903,11 +918,33 @@ server.registerTool(
         }
 
         const concatPath = path.join(workRoot, "concat.mp4");
-        await concatSegments({
-          segments: segmentFiles,
-          listPath: path.join(workRoot, "list.txt"),
-          outputPath: concatPath,
-        });
+        const transition =
+          args.transition && args.transition !== "none" && segments.length > 1
+            ? (args.transition as TransitionType)
+            : undefined;
+
+        if (transition) {
+          // 转场必须重编码全片：xfade 要求每段重新解码后逐帧混合
+          await concatWithTransition({
+            segments: segments.map((s, i) => ({
+              path: segmentFiles[i],
+              durationSec: s.durationSec,
+            })),
+            outputPath: concatPath,
+            transition,
+            transitionSec: args.transitionSec ?? 0.6,
+            // 只有各段自带音轨时才建音频链；整片音轨是拼完再混，走 muxAudio
+            hasAudio: hasSegmentAudio,
+            fps,
+            crf: args.crf,
+          });
+        } else {
+          await concatSegments({
+            segments: segmentFiles,
+            listPath: path.join(workRoot, "list.txt"),
+            outputPath: concatPath,
+          });
+        }
 
         if (args.audioPath && !hasSegmentAudio) {
           await muxAudio({
@@ -956,6 +993,13 @@ server.registerTool(
     const plan = segments
       .map((s, i) => `${i + 1}. ${s.note ?? s.page ?? (s.html ? "内联 HTML" : "续切")} · ${s.durationSec}s`)
       .join("\n");
+    const transitionNote =
+      args.transition && args.transition !== "none" && segments.length > 1
+        ? `\n转场：${args.transition} ${(args.transitionSec ?? 0.6).toFixed(2)}s（总时长约 ${(
+            segments.reduce((sum, s) => sum + s.durationSec, 0) -
+            (segments.length - 1) * (args.transitionSec ?? 0.6)
+          ).toFixed(1)}s）`
+        : "";
 
     if (job.status === "error") {
       return { content: [{ type: "text", text: `❌ 分镜渲染失败\n${job.error}` }], isError: true };
@@ -979,14 +1023,16 @@ server.registerTool(
       content: [
         {
           type: "text",
-          text: `${jobSummary(job)}\n分镜：\n${plan}`,
+          text: `${jobSummary(job)}\n分镜：\n${plan}${transitionNote}`,
         },
         {
           type: "resource_link",
           uri: fileUri(outputPath),
           name: path.basename(outputPath),
           mimeType: "video/mp4",
-          description: `${totalSegments} 段分镜拼接`,
+          description: transitionNote
+            ? `${totalSegments} 段分镜 + ${args.transition} 转场`
+            : `${totalSegments} 段分镜拼接`,
         },
       ],
     };

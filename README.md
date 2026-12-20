@@ -92,6 +92,14 @@ npx @dao-ai/mcp-video still  --page /render/demo --at 1.5 --name cover
     { "html": "<div style='...'>尾板</div>", "durationSec": 2 }
   ]
 }
+
+// ③ 带转场：段间淡入淡出，总时长按接缝数自动缩短
+{
+  "page": "/render/demo",
+  "segments": [{ "durationSec": 5 }, { "durationSec": 5 }, { "durationSec": 4 }],
+  "transition": "fade",
+  "transitionSec": 0.6
+}
 ```
 
 - 任一段带 `audioPath` 时，其余段自动补**等长静音**，保证拼接后音轨一致
@@ -99,6 +107,19 @@ npx @dao-ai/mcp-video still  --page /render/demo --at 1.5 --name cover
 - 拼接优先 `-c copy` 无损，失败自动回退重编码
 - 各段视频参数必须一致（同分辨率、同帧率、同编码），工具内部已统一
 - 顶层给一份**整片字幕**时，按各段时长自动切片后分别烧录（时间轴按全片计，不用自己算）
+- 段间可加**转场**：`transition` + `transitionSec`，默认硬切
+
+### 转场
+
+```jsonc
+{ "page": "/render/demo", "segments": [{ "durationSec": 5 }, { "durationSec": 5 }], "transition": "fade", "transitionSec": 0.6 }
+```
+
+- 类型：`fade`（最稳）、`dissolve`、`fadeblack` / `fadewhite`（章节切换）、`slideleft/right/up/down`、`wipeleft`、`circleopen`、`pixelize`、`zoomin`、`hblur`、`smoothleft`
+- 视频用 `xfade` 链式叠加，音频用 `acrossfade` 同步交叉淡化，**音画不会错位**
+- 总时长 = Σ段长 − (段数−1) × 转场时长；`transitionSec` 默认 0.6，超过最短段的 80% 会被自动夹住
+- 代价：转场要重编码全片（`concat -c copy` 的无损路径用不了），30 秒片大约多花十几秒
+- 每段先归一到同尺寸/同像素格式/同时间基再叠加，所以不同页、不同内联 HTML 混拼也能用
 
 `render_video` 主要参数：
 
