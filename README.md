@@ -548,6 +548,8 @@ gh api repos/dao-ai/mcp-video/actions/runners --jq '.runners[]|{name,status}'
 
 版本号只有一份：`package.json`。`dist/index.js` 运行时直接读它，`--version`、MCP 握手报的版本、`serverInfo` 全都来自这里，不存在第二处要同步的常量。
 
+**发布走 GitHub Actions，不要本地 `npm publish`**：只有 Actions 能拿到 OIDC（`id-token`），本地发布出来的包没有 provenance。
+
 ```powershell
 cd E:\ai\mcp-video
 npm version patch --no-git-tag-version     # 或 minor / 指定具体版本号
@@ -558,10 +560,46 @@ node test/ci-smoke.mjs                     # 需要本机 Chrome + ffmpeg
 git add -A
 git commit -m "chore(release): x.y.z"
 git tag -a vX.Y.Z -m "vX.Y.Z"
-git push origin main --tags
+git push origin main --tags                 # ← 推 tag 即触发 publish.yml
+```
 
+`publish.yml` 做的事：校验 tag 与 `package.json` 版本一致 → `npm ci` → build / lint / test / 入口冒烟 → `npm publish --provenance --access public` → 睡 60 秒核对 `dist-tags` 与 `dist.attestations`。也可以手动跑（`gh workflow run publish.yml`，带 `dry_run=true` 只构建不发布）。
+
+### 来源证明（provenance）
+
+从 0.12.2 起每个版本都带 provenance，消费者可以验：
+
+```powershell
+npm audit signatures            # 在装了本包的项目里跑
+npm view @dao-ai/mcp-video@0.12.2 --json dist.attestations
+```
+
+- **前提是源码仓库公开**。npm 官方明确：私有仓库即使包本身是 public 也不会生成 provenance（发布直接 422），这也是本仓库 2026-12-20 转为 public 的原因。
+- 认证用仓库 secret `NPM_TOKEN`（能跳过 2FA 的 automation token），签名用 Actions 的 OIDC token，两者缺一不可：`id-token: write` 权限写在 workflow 里，别删。
+- 以后若改用 [trusted publishing](https://docs.npmjs.com/trusted-publishers/)（在 npmjs.com 包设置里绑定本仓库和 `publish.yml`），就可以彻底删掉 `NPM_TOKEN`，provenance 会自动生成，连 `--provenance` 都不用写。
+
+本地手动发布（应急）仍可用，但会丢 provenance：
+
+```powershell
 npm publish --registry https://registry.npmjs.org/ --userconfig C:\Users\Lenovo\.npmrc
 ```
+
+三个坑（都踩过）：
+
+1. **必须显式带 `--registry` 和 `--userconfig`**。有些环境的 npm 默认走镜像 + 另一个 `.npmrc`，token 明明有效也一直报 `ENEEDAUTH`，很容易误判成 token 失效。
+2. **token 要能跳过 2FA**。账号开了两步验证时，普通 granular token 发布会被拒：`403 Two-factor authentication or granular access token with bypass 2fa enabled is required`。换成 Classic 的 **Automation** 类型，或 Granular 里勾上 **Bypass 2FA**，写进用户级 `.npmrc`：
+
+   ```
+   //registry.npmjs.org/:_authToken=npm_xxxxxxxx
+   ```
+3. **发布后 packument 有缓存**。`npm view <包> version` 可能还显示旧版本，别急着重发。直接查版本端点，或等一两分钟：
+
+   ```powershell
+   npm view @dao-ai/mcp-video@0.1.1 version --registry https://registry.npmjs.org/
+   npx -y --registry https://registry.npmjs.org/ @dao-ai/mcp-video --version   # 终检
+   ```
+
+重复版本号会被 registry 拒绝；`prepublishOnly` 已挂 `npm run build`，发布前会自动再编译一次。
 
 三个坑（都踩过）：
 

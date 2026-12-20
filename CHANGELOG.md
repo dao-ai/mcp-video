@@ -10,6 +10,19 @@
 
 （暂无）
 
+## [0.12.2] - 2026-12-20
+
+### 变更
+
+- **发布改为走 GitHub Actions 并带 provenance**：新增 `.github/workflows/publish.yml`（tag 触发 / 手动触发、`id-token: write`、tag 与 `package.json` 版本一致性校验、build + lint + test + 入口冒烟全过才发布、发布后自动核对 `dist.attestations`）。
+- 仓库由 private 转为 public —— npm 的 provenance 只对公开源码仓库生成，私有仓库发布会直接 422。
+- README「发版」章节改写：推 tag 即发布，本地 `npm publish` 只作应急；补充 provenance 验证方式与 trusted publishing 的可选升级路径。
+
+### 说明
+
+- 认证仍用仓库 secret `NPM_TOKEN`（能跳过 2FA 的 automation token），签名由 Actions 的 OIDC token 提供；后续可切换到 trusted publishing 彻底免 token。
+- 本版无功能变更。
+
 ## [0.12.1] - 2026-12-20
 
 ### 文档
@@ -177,7 +190,8 @@
 - 项目由「机枢日报」视频流水线拆分而来，先叫 `nextjs-video-mcp`，后统一命名为 `mcp-video`；日报相关流水线已迁出到独立仓库，本仓库只保留通用渲染能力。
 - 期间踩过并修掉的坑：出片前预热页面、退出码 3 自动重试、子进程输出强制 UTF-8、BGM 前段听不见（`dynaudnorm`）、CI 与 self-hosted runner 搭建。
 
-[Unreleased]: https://github.com/dao-ai/mcp-video/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/dao-ai/mcp-video/compare/v0.12.2...HEAD
+[0.12.2]: https://github.com/dao-ai/mcp-video/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/dao-ai/mcp-video/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/dao-ai/mcp-video/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/dao-ai/mcp-video/compare/v0.10.0...v0.11.0
