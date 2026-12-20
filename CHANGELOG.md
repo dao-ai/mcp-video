@@ -10,6 +10,14 @@
 
 （暂无）
 
+## [0.12.1] - 2026-12-20
+
+### 文档
+
+- 新增本 CHANGELOG，补齐 0.1.0 → 0.12.0 的全部版本记录（含各版实测数字与踩过的坑）。
+- README 顶部加入 CHANGELOG 入口；「发版」流程新增一步：发布前先把 `[Unreleased]` 落成 `[x.y.z] - 日期`。
+- `package.json` 的 `files` 加入 `CHANGELOG.md`，随包分发。本版无代码变更。
+
 ## [0.12.0] - 2026-12-20
 
 ### 新增
@@ -169,7 +177,8 @@
 - 项目由「机枢日报」视频流水线拆分而来，先叫 `nextjs-video-mcp`，后统一命名为 `mcp-video`；日报相关流水线已迁出到独立仓库，本仓库只保留通用渲染能力。
 - 期间踩过并修掉的坑：出片前预热页面、退出码 3 自动重试、子进程输出强制 UTF-8、BGM 前段听不见（`dynaudnorm`）、CI 与 self-hosted runner 搭建。
 
-[Unreleased]: https://github.com/dao-ai/mcp-video/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/dao-ai/mcp-video/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/dao-ai/mcp-video/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/dao-ai/mcp-video/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/dao-ai/mcp-video/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/dao-ai/mcp-video/compare/v0.9.0...v0.10.0
