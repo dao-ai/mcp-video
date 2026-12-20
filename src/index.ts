@@ -5,6 +5,7 @@ import { z } from "zod";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { createRequire } from "node:module";
 import {
   captureFrames,
   captureStill,
@@ -17,7 +18,10 @@ import {
 } from "./render.js";
 import { resolveBaseUrl, resolveOutputDir, resolveWorkDir, slugify } from "./env.js";
 
-const VERSION = "0.1.0";
+// 版本号只留一份：从 package.json 读，避免常量与发包版本不同步。
+// dist/index.js 在 dist/ 下，../package.json 就是包根，发布后同样成立。
+const pkg = createRequire(import.meta.url)("../package.json") as { version: string };
+const VERSION = pkg.version;
 
 const SIZE_PRESETS = {
   vertical: { width: 1080, height: 1920 },
