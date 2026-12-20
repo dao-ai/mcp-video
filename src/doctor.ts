@@ -72,7 +72,7 @@ function runCmd(cmd: string, args: string[], timeoutMs = 8000): Promise<RunResul
 }
 
 /** 目录是否真的写得进去（mkdir 成功不代表有写权限，比如只读盘） */
-async function checkWritableDir(dir: string, label: string): Promise<Check> {
+function checkWritableDir(dir: string, label: string): Check {
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch (err) {
@@ -119,7 +119,7 @@ async function checkWritableDir(dir: string, label: string): Promise<Check> {
   return { title: label, status: "ok", detail: `${dir} 可写${freeNote}` };
 }
 
-async function checkBrowser(): Promise<Check> {
+function checkBrowser(): Check {
   try {
     const browser = resolveBrowserPath();
     return { title: "浏览器（逐帧截图用）", status: "ok", detail: browser };
@@ -244,7 +244,7 @@ async function checkDevServer(): Promise<Check> {
   }
 }
 
-async function checkJobRecords(workDir: string): Promise<Check> {
+function checkJobRecords(workDir: string): Check {
   const dir = path.join(workDir, "jobs");
   try {
     const names = fs.readdirSync(dir).filter((n) => n.endsWith(".json"));
@@ -283,13 +283,10 @@ export async function runDoctor(version: string): Promise<DoctorReport> {
   const ff = await checkFfmpeg();
   checks.push(...ff.checks);
   checks.push(await checkFfprobe());
-  checks.push(await checkBrowser());
+  checks.push(checkBrowser());
 
-  let outputDir = "";
-  let workDir = "";
   try {
-    outputDir = resolveOutputDir();
-    checks.push(await checkWritableDir(outputDir, "成片输出目录"));
+    checks.push(checkWritableDir(resolveOutputDir(), "成片输出目录"));
   } catch (err) {
     checks.push({
       title: "成片输出目录",
@@ -298,9 +295,9 @@ export async function runDoctor(version: string): Promise<DoctorReport> {
     });
   }
   try {
-    workDir = resolveWorkDir();
-    checks.push(await checkWritableDir(workDir, "临时帧目录"));
-    checks.push(await checkJobRecords(workDir));
+    const workDir = resolveWorkDir();
+    checks.push(checkWritableDir(workDir, "临时帧目录"));
+    checks.push(checkJobRecords(workDir));
   } catch (err) {
     checks.push({
       title: "临时帧目录",
@@ -356,3 +353,4 @@ export function formatDoctorReport(report: DoctorReport): string {
   ];
   return lines.join("\n");
 }
+

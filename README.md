@@ -409,11 +409,27 @@ Playwright 截一帧 → JPEG Buffer → 直接写进 ffmpeg 的 stdin（image2p
 
 成片一致性：同一配置两条路出的片，时长 6.000 s 对 6.000 s、帧数 180 对 180、体积同量级；流水线 + 烧字幕抽帧核对过字幕位置与文字正确；分镜三段 + fade 0.5 s 成片 5.000 s（理论 5.000 s）。
 
+## 测试与代码检查
+
+```powershell
+npm run typecheck   # tsc --noEmit，只做类型检查
+npm run lint        # eslint（flat config，type-aware 规则）
+npm test            # 编译 test/ → .test-build，再用 node --test 跑全部用例
+```
+
+- 测试用 Node 内置 `node:test`，不引 Jest/Vitest。用例写成 TypeScript，由 `tsconfig.test.json` 编到 `.test-build/`（已 gitignore），再交给 `node --test` 执行。
+- 37 个用例 / 11 个 suite，只测不碰机器资源的纯逻辑：
+  - `test/subtitles.test.ts` — SRT/VTT 解析（乱序、BOM、CRLF、非法块）、窗口切片（平移、边界截断、<80 ms 残句丢弃）、ASS 生成（PlayRes、字号与底边距随高度缩放、花括号转义、`\N` 换行）、落盘与文件名清洗。
+  - `test/cleanup.test.ts` — 配额/超期两刀、最新 N 个保护、dry-run 不动盘、非本服务文件名只计数不删、残留临时目录清理但保留 `jobs/`。
+  - `test/core.test.ts` — `slugify`、`isCancelled` 跨包判定、`TRANSITION_TYPES` 表完整性。
+- 真实出片链路（Chrome + ffmpeg，慢且吃机器）不进单测，交给 `npm run e2e` 和 `e2e.yml` 里的 `ci-smoke`。
+- 坑：`node --test` 要传 glob，`node --test ".test-build/test/**/*.test.js"`；直接传目录会 `MODULE_NOT_FOUND`。
+
 ## CI
 
 | 工作流 | 触发 | 跑在哪 | 内容 |
 | --- | --- | --- | --- |
-| `ci.yml` | push main / PR / 手动 | GitHub `ubuntu-latest` | `npm ci` → `npm run build`（tsc 严格模式类型检查）→ 入口冒烟 |
+| `ci.yml` | push main / PR / 手动 | GitHub `ubuntu-latest` | `npm ci` → `npm run build` → `npm run lint` → `npm test` → 入口冒烟 |
 | `e2e.yml` | 手动 / 每天 08:00（北京时间） | 本机 self-hosted（`STARLAKE`） | 环境自检（node/ffmpeg/Chrome）→ 构建 → `test/ci-smoke.mjs` 用内联 HTML 出 1 秒片并校验时长 |
 
 `test/ci-smoke.mjs` 不需要 Next.js 站点，只依赖 Chrome + ffmpeg，所以能放进自动化。
@@ -474,10 +490,12 @@ mcp-video/
 ├── src/             MCP 工具定义、任务队列、逐帧采集与编码
 ├── site/            Next.js 画布（示例页 /render/demo），独立依赖
 ├── test/
+│   ├── subtitles.test.ts / cleanup.test.ts / core.test.ts   单元测试（node:test）
 │   ├── e2e.mjs      stdio 全链路自测（需 Next.js 在跑）
 │   ├── ci-smoke.mjs CI 用冒烟（内联 HTML，不依赖站点）
 │   ├── prompts-smoke.mjs     提示词模板冒烟
 │   └── bench*.mjs   性能基准
+├── eslint.config.mjs、tsconfig.test.json   代码检查与测试编译配置
 ├── examples/        inline-motion.html、storyboard-30s.json（可直接跑）
 ├── .github/workflows/  ci.yml、e2e.yml
 ├── renders/         成片输出

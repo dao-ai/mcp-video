@@ -19,12 +19,12 @@ async function shootFrame(
   format: FrameFormat,
   quality: number,
 ): Promise<Buffer> {
-  const result = (await cdp.send("Page.captureScreenshot", {
+  const result = await cdp.send("Page.captureScreenshot", {
     format,
     ...(format === "jpeg" ? { quality, optimizeForSpeed: true } : {}),
     fromSurface: true,
     captureBeyondViewport: false,
-  })) as { data: string };
+  });
   return Buffer.from(result.data, "base64");
 }
 
@@ -877,3 +877,4 @@ export async function probeVideo(filePath: string): Promise<{
     : undefined;
   return { sizeBytes: stat.size, durationSec };
 }
+

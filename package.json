@@ -1,6 +1,6 @@
 {
   "name": "@dao-ai/mcp-video",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "MCP server that renders Next.js pages (or inline HTML) into frame-accurate MP4 videos with Playwright + ffmpeg",
   "type": "module",
   "license": "MIT",
@@ -50,6 +50,9 @@
     "start": "node dist/index.js",
     "dev": "tsc -p tsconfig.json --watch",
     "prepublishOnly": "npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "test": "tsc -p tsconfig.test.json && node --test --test-reporter=spec \".test-build/test/**/*.test.js\"",
     "e2e": "node test/e2e.mjs",
     "prompts": "node test/prompts-smoke.mjs",
     "example": "node scripts/example-inline.mjs",
@@ -64,7 +67,10 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^22.10.0",
-    "typescript": "^5.7.0"
+    "eslint": "^10.17.0",
+    "typescript": "^5.7.0",
+    "typescript-eslint": "^8.76.0"
   }
 }

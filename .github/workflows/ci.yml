@@ -29,6 +29,12 @@ jobs:
       - name: 编译（tsc 严格模式，等同类型检查）
         run: npm run build
 
+      - name: 代码风格检查
+        run: npm run lint
+
+      - name: 单元测试
+        run: npm test
+
       - name: 冒烟测试
         run: |
           node dist/index.js --version

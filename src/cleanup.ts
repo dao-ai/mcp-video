@@ -65,10 +65,10 @@ const sizeText = (bytes: number) => {
  * 清理输出目录：先按"超过保留天数"删，再按"超出配额"从最老的开始删。
  * 两道保险：最新的 keepLatest 个永不动、不是本服务命名的文件永不动。
  */
-export async function cleanOutputs(
+export function cleanOutputs(
   config: CleanConfig,
   opts: { dryRun?: boolean; outputDir?: string; workDir?: string } = {},
-): Promise<CleanResult> {
+): CleanResult {
   const outputDir = opts.outputDir ?? resolveOutputDir();
   const dryRun = Boolean(opts.dryRun);
   const now = Date.now();
@@ -207,4 +207,5 @@ export function formatCleanResult(r: CleanResult): string {
   }
   return lines.join("\n");
 }
+
 

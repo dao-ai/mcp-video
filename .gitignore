@@ -3,6 +3,7 @@
 
 # 编译产物
 /dist
+/.test-build
 
 # 出片结果（体积大、可复现）
 /renders

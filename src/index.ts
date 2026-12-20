@@ -22,7 +22,6 @@ import {
   probeVideo,
   TRANSITION_TYPES,
   type CaptureOptions,
-  type TransitionType,
 } from "./render.js";
 import { prepareSubtitleFile, subtitleFileName } from "./subtitles.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
@@ -340,7 +339,7 @@ function parseCliArgs(argv: string[]): CliArgs {
 
 async function runCli(command: "render" | "still" | "poster", argv: string[]): Promise<number> {
   const flags = parseCliArgs(argv);
-  const asString = (k: string) => (typeof flags[k] === "string" ? (flags[k] as string) : undefined);
+  const asString = (k: string) => (typeof flags[k] === "string" ? flags[k] : undefined);
   const asNumber = (k: string) => {
     const v = asString(k);
     if (v === undefined) return undefined;
@@ -355,7 +354,7 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
       console.error(`❌ 找不到视频：用 --video 指定成片路径（输出目录 ${resolveOutputDir()} 里也没有 mp4）`);
       return 2;
     }
-    const format = (asString("format") === "jpg" ? "jpg" : "png") as "png" | "jpg";
+    const format = asString("format") === "jpg" ? "jpg" : "png";
     const at = asNumber("at") ?? 1;
     const outDir = asString("out-dir");
     const outputDir = outDir ? path.resolve(outDir) : resolveOutputDir();
@@ -1042,7 +1041,7 @@ server.registerTool(
               startOffsetSec,
               workers: args.workers ?? 1,
               signal: controller.signal,
-              onProgress: (done: number, total: number) => {
+              onProgress: (done: number, _total: number) => {
                 const before = segs
                   .slice(0, i)
                   .reduce((sum, s) => sum + Math.round(s.durationSec * fps), 0);
@@ -1098,7 +1097,7 @@ server.registerTool(
         const concatPath = path.join(workRoot, "concat.mp4");
         const transition =
           args.transition && args.transition !== "none" && segs.length > 1
-            ? (args.transition as TransitionType)
+            ? args.transition
             : undefined;
 
         if (transition) {
@@ -1400,14 +1399,14 @@ server.registerTool(
       keepLatest: z.number().int().min(1).max(500).optional().describe("保底保留最新几个，默认 10"),
     },
   },
-  async (args) => {
+  (args) => {
     const config = resolveCleanConfig({
       ...(args.quotaGb !== undefined ? { quotaBytes: Math.round(args.quotaGb * 1024 ** 3) } : {}),
       ...(args.keepDays !== undefined ? { keepDays: args.keepDays } : {}),
       ...(args.keepLatest !== undefined ? { keepLatest: args.keepLatest } : {}),
     });
     try {
-      const result = await cleanOutputs(config, { dryRun: args.dryRun ?? false });
+      const result = cleanOutputs(config, { dryRun: args.dryRun ?? false });
       return {
         content: [{ type: "text", text: formatCleanResult(result) }],
         structuredContent: result as unknown as Record<string, unknown>,
@@ -1695,7 +1694,7 @@ server.registerResource(
     description: "怎么写出可在 MCP 里精确出片的 Next.js 页面",
     mimeType: "text/markdown",
   },
-  async (uri) => ({
+  (uri) => ({
     contents: [
       {
         uri: uri.href,
@@ -1848,7 +1847,7 @@ async function main() {
       ...(keepDays !== undefined ? { keepDays } : {}),
       ...(keepLatest !== undefined ? { keepLatest } : {}),
     });
-    const result = await cleanOutputs(config, { dryRun: argv.includes("--dry-run") });
+    const result = cleanOutputs(config, { dryRun: argv.includes("--dry-run") });
     if (argv.includes("--json")) console.log(JSON.stringify(result, null, 2));
     else console.log(formatCleanResult(result));
     process.exitCode = 0;
@@ -1907,7 +1906,7 @@ async function main() {
   await pruneJobRecords();
   // 启动时顺手清一次：只按保留天数与配额删旧成片，正在跑的新文件不会碰到
   try {
-    const cleaned = await cleanOutputs(resolveCleanConfig());
+    const cleaned = cleanOutputs(resolveCleanConfig());
     if (cleaned.deleted.length > 0 || cleaned.removedWorkDirs.length > 0) {
       console.error(
         `[mcp-video] 启动清理：删 ${cleaned.deleted.length} 个旧成片（${(
@@ -1927,3 +1926,6 @@ main().catch((err) => {
   console.error("[mcp-video] 启动失败：", err);
   process.exit(1);
 });
+
+
+
