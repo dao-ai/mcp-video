@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import {
   captureFrames,
+  captureAndEncode,
   captureStill,
   concatSegments,
   concatWithTransition,
@@ -747,12 +748,9 @@ server.registerTool(
         holdingSlot = true;
         job.status = "running";
         void persistJob(job);
-        const captureResult = await captureFrames(capture);
-        const captureMs = Date.now() - startedAt;
-        await encodeFrames({
-          framesDir,
-          ext: captureResult.ext,
-          fps,
+        // 边采边编：单页面采集且不需要留帧时，帧直接进 ffmpeg stdin，编码与截图重叠跑
+        const usePipeline = (args.workers ?? 1) <= 1 && !args.keepFrames;
+        const encodeOpts = {
           outputPath,
           crf: args.crf,
           audioPath: args.audioPath,
@@ -760,10 +758,24 @@ server.registerTool(
           bgmPath: args.bgmPath,
           bgmVolume: args.bgmVolume,
           subtitleFile,
-          signal: controller.signal,
-        });
+        };
+        const captureResult = usePipeline
+          ? await captureAndEncode({ ...capture, ...encodeOpts })
+          : await captureFrames(capture);
+        const captureMs = Date.now() - startedAt;
+        if (!usePipeline) {
+          await encodeFrames({
+            framesDir,
+            ext: captureResult.ext,
+            fps,
+            ...encodeOpts,
+            signal: controller.signal,
+          });
+        }
         console.error(
-          `[mcp-video] ${id} 采集 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s，编码 ${((Date.now() - startedAt - captureMs) / 1000).toFixed(1)}s`,
+          usePipeline
+            ? `[mcp-video] ${id} 边采边编 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s（含编码）`
+            : `[mcp-video] ${id} 采集 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s，编码 ${((Date.now() - startedAt - captureMs) / 1000).toFixed(1)}s`,
         );
         const info = await probeVideo(outputPath);
         job.frames = captureResult.frames;
@@ -980,6 +992,8 @@ server.registerTool(
         holdingSlot = true;
         job.status = "running";
         void persistJob(job);
+        // 流水线模式不再由 captureFrames 顺带建目录，分段成片的父目录得自己建
+        await fs.mkdir(workRoot, { recursive: true });
         if (args.page || args.html) globalTarget = await resolveTarget(args);
         const hasSegmentAudio = segs.some((s) => Boolean(s.audioPath));
 
@@ -1013,7 +1027,9 @@ server.registerTool(
           }
 
           try {
-            const captureResult = await captureFrames({
+            // 每段同样走"边采边编"：分段越多省得越多，且不再往磁盘堆几百 MB 帧
+            const segPipeline = (args.workers ?? 1) <= 1 && !args.keepFrames;
+            const segCapture = {
               url: target.url,
               width,
               height,
@@ -1025,7 +1041,7 @@ server.registerTool(
               startOffsetSec,
               workers: args.workers ?? 1,
               signal: controller.signal,
-              onProgress: (done, total) => {
+              onProgress: (done: number, total: number) => {
                 const before = segs
                   .slice(0, i)
                   .reduce((sum, s) => sum + Math.round(s.durationSec * fps), 0);
@@ -1047,12 +1063,8 @@ server.registerTool(
                   },
                 });
               },
-            });
-
-            await encodeFrames({
-              framesDir: segFramesDir,
-              ext: captureResult.ext,
-              fps,
+            };
+            const segEncode = {
               outputPath: segOutput,
               crf: args.crf,
               audioPath: seg.audioPath,
@@ -1060,8 +1072,20 @@ server.registerTool(
               silenceSec: hasSegmentAudio && !seg.audioPath ? seg.durationSec : undefined,
               trimSec: seg.durationSec,
               subtitleFile: segSubtitle,
-              signal: controller.signal,
-            });
+            };
+
+            const captureResult = segPipeline
+              ? await captureAndEncode({ ...segCapture, ...segEncode })
+              : await captureFrames(segCapture);
+            if (!segPipeline) {
+              await encodeFrames({
+                framesDir: segFramesDir,
+                ext: captureResult.ext,
+                fps,
+                ...segEncode,
+                signal: controller.signal,
+              });
+            }
 
             segmentFiles.push(segOutput);
           } finally {

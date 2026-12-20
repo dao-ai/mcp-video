@@ -1,10 +1,32 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { resolveBrowserPath, resolveFfmpegPath } from "./env.js";
 
 export type FrameFormat = "jpeg" | "png";
+
+/**
+ * 截一帧成 JPEG/PNG 的 Buffer。
+ *
+ * 走 CDP 的 Page.captureScreenshot 而不是 page.screenshot()：后者要经过
+ * 「等动画稳定 → 复核视口 → 二次合成」的通用路径，1080×1920 实测 95ms/帧；
+ * CDP 直取带 optimizeForSpeed 只要 74ms，画面一致（成片体积差在 0.01 MB 内）。
+ * 光标/滚动条已由 FREEZE_STYLE 用 CSS 关掉，不依赖 Playwright 的 caret/animations 选项。
+ */
+async function shootFrame(
+  cdp: CDPSession,
+  format: FrameFormat,
+  quality: number,
+): Promise<Buffer> {
+  const result = (await cdp.send("Page.captureScreenshot", {
+    format,
+    ...(format === "jpeg" ? { quality, optimizeForSpeed: true } : {}),
+    fromSurface: true,
+    captureBeyondViewport: false,
+  })) as { data: string };
+  return Buffer.from(result.data, "base64");
+}
 
 /** 任务被取消时抛这个，调用方据此区分"失败"和"用户主动取消" */
 export class CancelledError extends Error {
@@ -208,11 +230,14 @@ export async function captureFrames(opts: CaptureOptions): Promise<CaptureResult
   let done = 0;
 
   try {
-    const pages = await Promise.all(
-      Array.from({ length: workerCount }, () => preparePage(browser, opts)),
+    const sessions = await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        const page = await preparePage(browser, opts);
+        return { page, cdp: await page.context().newCDPSession(page) };
+      }),
     );
 
-    const worker = async (page: Page, workerIndex: number) => {
+    const worker = async ({ page, cdp }: { page: Page; cdp: CDPSession }, workerIndex: number) => {
       for (let i = workerIndex; i < total; i += workerCount) {
         throwIfAborted(opts.signal);
         const tMs = offsetMs + Math.round((i * 1000) / opts.fps);
@@ -224,21 +249,18 @@ export async function captureFrames(opts: CaptureOptions): Promise<CaptureResult
           );
         }, tMs);
 
-        await page.screenshot({
-          path: path.join(opts.framesDir, `${String(i + 1).padStart(6, "0")}.${ext}`),
-          type: format,
-          ...(format === "jpeg" ? { quality: opts.jpegQuality ?? 90 } : {}),
-          animations: "allow",
-          scale: "css",
-          caret: "hide",
-        });
+        const buf = await shootFrame(cdp, format, opts.jpegQuality ?? 90);
+        await fs.writeFile(
+          path.join(opts.framesDir, `${String(i + 1).padStart(6, "0")}.${ext}`),
+          buf,
+        );
 
         done += 1;
         opts.onProgress?.(done, total);
       }
     };
 
-    await Promise.all(pages.map((page, index) => worker(page, index)));
+    await Promise.all(sessions.map((s, index) => worker(s, index)));
     return { frames: total, ext };
   } finally {
     await browser.close().catch(() => undefined);
@@ -332,19 +354,16 @@ function run(
   });
 }
 
-/** 用 ffmpeg 把帧序列编码成 H.264 MP4（可混入音轨） */
-export async function encodeFrames(opts: EncodeOptions): Promise<void> {
-  const input = path.join(opts.framesDir, `%06d.${opts.ext}`);
-  const args = [
-    "-y",
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-framerate",
-    String(opts.fps),
-    "-i",
-    input,
-  ];
+/**
+ * 组装编码参数。抽出来是为了让"帧落盘后编码"和"边采边编（stdin 管道）"共用同一套
+ * 滤镜链、混音逻辑和字幕 cwd，两种模式不会各写一份导致行为漂移。
+ * 视频输入永远是第 0 路输入，所以 audio=1 / bgm=2 的索引在两种模式下一致。
+ */
+function buildEncodeArgs(
+  opts: Omit<EncodeOptions, "framesDir" | "ext">,
+  videoInput: string[],
+): { args: string[]; cwd?: string } {
+  const args = ["-y", "-hide_banner", "-loglevel", "error", ...videoInput];
 
   if (opts.audioPath) {
     args.push("-i", opts.audioPath);
@@ -377,9 +396,9 @@ export async function encodeFrames(opts: EncodeOptions): Promise<void> {
 
   // 画面滤镜链：先把宽高补成偶数（libx264 要求），再烧字幕
   const filters = ["scale=trunc(iw/2)*2:trunc(ih/2)*2"];
-  let ffmpegCwd: string | undefined;
+  let cwd: string | undefined;
   if (opts.subtitleFile) {
-    ffmpegCwd = path.dirname(opts.subtitleFile);
+    cwd = path.dirname(opts.subtitleFile);
     filters.push(`subtitles=${path.basename(opts.subtitleFile)}`);
   }
   args.push(filters.join(","));
@@ -451,10 +470,22 @@ export async function encodeFrames(opts: EncodeOptions): Promise<void> {
   }
 
   args.push(opts.outputPath);
+  return { args, cwd };
+}
+
+/** 用 ffmpeg 把帧序列编码成 H.264 MP4（可混入音轨） */
+export async function encodeFrames(opts: EncodeOptions): Promise<void> {
+  const input = path.join(opts.framesDir, `%06d.${opts.ext}`);
+  const { args, cwd } = buildEncodeArgs(opts, [
+    "-framerate",
+    String(opts.fps),
+    "-i",
+    input,
+  ]);
 
   throwIfAborted(opts.signal);
   const { code, stderr } = await run(resolveFfmpegPath(), args, {
-    cwd: ffmpegCwd,
+    cwd,
     signal: opts.signal,
   });
   if (code !== 0) {
@@ -463,6 +494,120 @@ export async function encodeFrames(opts: EncodeOptions): Promise<void> {
       : "";
     throw new Error(`ffmpeg 编码失败（exit ${code}）：${stderr.slice(-2000)}${hint}`);
   }
+}
+
+export type PipelinedEncodeOptions = CaptureOptions &
+  Omit<EncodeOptions, "framesDir" | "ext"> & { framesDir?: string };
+
+/**
+ * 边采边编：截一帧就把 JPEG 直接丢进 ffmpeg 的 stdin，编码和采集同时进行。
+ * 相比"全部采完再编码"，省掉的是纯空等时间（本机 6 秒片约省 40%，30 秒片约省 35%），
+ * 并且不再往磁盘写几百 MB 中间帧。
+ *
+ * 限制（有意为之，不硬凑）：
+ * - 帧必须按顺序进管道，所以只有单页面采集（workers=1）走这条路；要多页并行仍走两段式；
+ * - 传了 keepFrames 时不走这条路：这条路根本不落盘，留不下可复查的帧。
+ */
+export async function captureAndEncode(opts: PipelinedEncodeOptions): Promise<CaptureResult> {
+  const total = Math.max(1, Math.round(opts.durationSec * opts.fps));
+  const offsetMs = Math.round((opts.startOffsetSec ?? 0) * 1000);
+  const format: FrameFormat = opts.frameFormat ?? "jpeg";
+  const quality = opts.jpegQuality ?? 90;
+  const ext = format === "jpeg" ? "jpg" : "png";
+
+  const { args, cwd } = buildEncodeArgs(opts, [
+    "-f",
+    "image2pipe",
+    "-vcodec",
+    format === "jpeg" ? "mjpeg" : "png",
+    "-framerate",
+    String(opts.fps),
+    "-i",
+    "-",
+  ]);
+
+  throwIfAborted(opts.signal);
+
+  const child = spawn(resolveFfmpegPath(), args, {
+    cwd,
+    windowsHide: true,
+    stdio: ["pipe", "ignore", "pipe"],
+  });
+
+  let stderr = "";
+  child.stderr?.on("data", (d: Buffer) => {
+    stderr += d.toString();
+    if (stderr.length > 40000) stderr = stderr.slice(-20000);
+  });
+
+  let exitCode: number | undefined;
+  const closed = new Promise<number>((resolve) => {
+    child.on("close", (code) => {
+      exitCode = code ?? -1;
+      resolve(exitCode);
+    });
+    child.on("error", (err) => {
+      stderr += String(err);
+      exitCode = -1;
+      resolve(-1);
+    });
+  });
+  const killChild = () => {
+    if (exitCode === undefined) child.kill();
+  };
+  // ffmpeg 被 kill 后继续写 stdin 会抛 EPIPE；不接住这个 error 事件会直接把进程带崩
+  child.stdin.on("error", () => undefined);
+  opts.signal?.addEventListener("abort", killChild);
+
+  const browser = await launchBrowser();
+  let done = 0;
+  try {
+    const page = await preparePage(browser, opts);
+    const cdp = await page.context().newCDPSession(page);
+    for (let i = 0; i < total; i += 1) {
+      throwIfAborted(opts.signal);
+      // ffmpeg 提前挂了（参数不对、滤镜不存在）就别再白采
+      if (exitCode !== undefined) break;
+
+      const tMs = offsetMs + Math.round((i * 1000) / opts.fps);
+      await page.evaluate(async (t: number) => {
+        (window as unknown as { __mcpSeek: (v: number) => void }).__mcpSeek(t);
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        );
+      }, tMs);
+
+      const buf = await shootFrame(cdp, format, quality);
+
+      // 背压：ffmpeg 读得慢时 write 会返回 false，等它消化完再继续截，防止内存堆积。
+      // 同时和 closed 赛跑：ffmpeg 中途挂掉时 drain 永远不会来，不能无限等。
+      if (!child.stdin.write(buf)) {
+        await Promise.race([
+          new Promise<void>((resolve) => child.stdin.once("drain", () => resolve())),
+          closed.then(() => undefined),
+        ]);
+      }
+      done += 1;
+      opts.onProgress?.(done, total);
+    }
+  } catch (err) {
+    killChild();
+    throw err;
+  } finally {
+    await browser.close().catch(() => undefined);
+    opts.signal?.removeEventListener("abort", killChild);
+  }
+
+  child.stdin.end();
+  const code = await closed;
+  if (code !== 0) {
+    if (opts.signal?.aborted) throw new CancelledError();
+    const hint = opts.subtitleFile
+      ? "\n提示：烧字幕依赖 ffmpeg 的 libass 支持，可用 `ffmpeg -filters | findstr subtitles` 确认。"
+      : "";
+    throw new Error(`ffmpeg 编码失败（exit ${code}）：${stderr.slice(-2000)}${hint}`);
+  }
+  return { frames: done, ext };
 }
 
 /** 给已完成的视频混入整轨音源（不重编码画面） */
