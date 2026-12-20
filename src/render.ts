@@ -77,6 +77,11 @@ export interface CaptureOptions {
    * 多进程分片时每个进程抓一段连续帧，各自管道编码成分段，最后无损拼接。
    */
   frameRange?: { from: number; to: number };
+  /**
+   * 透明底：把页面默认背景改成全透明，帧一律出 PNG（JPEG 没有 alpha），
+   * 编码走 VP9 + yuva420p 的 webm，能直接叠在实拍画面上。
+   */
+  transparent?: boolean;
 }
 
 export interface CaptureResult {
@@ -108,6 +113,8 @@ export interface EncodeOptions {
   audioDurationSec?: number;
   /** x264 线程数。分片并发时每个 ffmpeg 分少一点，别互相抢核 */
   x264Threads?: number;
+  /** 透明底：VP9 + yuva420p 的 webm，音频改 libopus（webm 不收 AAC） */
+  transparent?: boolean;
   /** 没有音轨但需要统一音频流时，补一条等长静音（分段拼接时用） */
   silenceSec?: number;
   /** 强制截到精确时长，避免 AAC 帧填充导致分段时长累积漂移 */
@@ -189,7 +196,7 @@ async function preparePage(
   browser: Browser,
   opts: Pick<
     CaptureOptions,
-    "url" | "width" | "height" | "waitSelector" | "readyTimeoutMs" | "hideSelectors"
+    "url" | "width" | "height" | "waitSelector" | "readyTimeoutMs" | "hideSelectors" | "transparent"
   >,
 ): Promise<Page> {
   const page = await browser.newPage({
@@ -230,14 +237,36 @@ async function preparePage(
   }
 
   await page.evaluate(SEEK_HOOK);
+
+  // 透明底：页面自己的白底用 CSS 压掉；真正的 alpha 还要靠 CDP 把默认背景色设透明，
+  // 但那条覆写只对"发命令的那个会话"生效，所以必须在截图会话上发（见 openCaptureSession）。
+  if (opts.transparent) {
+    await page
+      .addStyleTag({ content: "html, body, #__next, main { background: transparent !important; }" })
+      .catch(() => undefined);
+  }
   return page;
+}
+
+/**
+ * 截图专用 CDP 会话。透明底时在这个会话上把默认背景色 alpha 设成 0，
+ * 不这么做 Page.captureScreenshot 出来的 PNG 仍然是不带 alpha 的 rgb24。
+ */
+async function openCaptureSession(page: Page, transparent: boolean): Promise<CDPSession> {
+  const cdp = await page.context().newCDPSession(page);
+  if (transparent) {
+    await cdp
+      .send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } })
+      .catch(() => undefined);
+  }
+  return cdp;
 }
 
 /** 逐帧定位 + 截图。多页面轮流分摊帧号，同一时刻只被一个页面渲染 */
 export async function captureFrames(opts: CaptureOptions): Promise<CaptureResult> {
   const total = Math.max(1, Math.round(opts.durationSec * opts.fps));
   const offsetMs = Math.round((opts.startOffsetSec ?? 0) * 1000);
-  const format: FrameFormat = opts.frameFormat ?? "jpeg";
+  const format: FrameFormat = opts.transparent ? "png" : (opts.frameFormat ?? "jpeg");
   const ext = format === "jpeg" ? "jpg" : "png";
   const workerCount = Math.min(Math.max(opts.workers ?? 1, 1), 4, total);
 
@@ -251,7 +280,7 @@ export async function captureFrames(opts: CaptureOptions): Promise<CaptureResult
     const sessions = await Promise.all(
       Array.from({ length: workerCount }, async () => {
         const page = await preparePage(browser, opts);
-        return { page, cdp: await page.context().newCDPSession(page) };
+        return { page, cdp: await openCaptureSession(page, Boolean(opts.transparent)) };
       }),
     );
 
@@ -400,27 +429,48 @@ function buildEncodeArgs(
     args.push("-stream_loop", "-1", "-i", opts.bgmPath);
   }
 
-  args.push(
-    "-c:v",
-    "libx264",
-    "-preset",
-    "medium",
-    "-crf",
-    String(opts.crf ?? 18),
-    "-pix_fmt",
-    "yuv420p",
-    "-vf",
-  );
+  if (opts.transparent) {
+    // 透明底：VP9 + yuva420p 装进 webm，浏览器/剪映都能保留 alpha。
+    // -auto-alt-ref 0 是 VP9 alpha 的硬要求，开了 alt-ref 会把 alpha 平面吃掉。
+    args.push(
+      "-c:v",
+      "libvpx-vp9",
+      "-pix_fmt",
+      "yuva420p",
+      "-b:v",
+      "0",
+      "-crf",
+      String(opts.crf ?? 28),
+      "-auto-alt-ref",
+      "0",
+      "-row-mt",
+      "1",
+      "-vf",
+    );
+  } else {
+    args.push(
+      "-c:v",
+      "libx264",
+      "-preset",
+      "medium",
+      "-crf",
+      String(opts.crf ?? 18),
+      "-pix_fmt",
+      "yuv420p",
+      "-vf",
+    );
+  }
 
-  // 画面滤镜链：先把宽高补成偶数（libx264 要求），再烧字幕
+  // 画面滤镜链：先把宽高补成偶数（libx264/VP9 都要求），再烧字幕
   const filters = ["scale=trunc(iw/2)*2:trunc(ih/2)*2"];
   let cwd: string | undefined;
   if (opts.subtitleFile) {
     cwd = path.dirname(opts.subtitleFile);
     filters.push(`subtitles=${path.basename(opts.subtitleFile)}`);
   }
-  args.push(filters.join(","));
-  args.push("-r", String(opts.fps), "-movflags", "+faststart");
+  args.push(filters.join(","), "-r", String(opts.fps));
+  // faststart 是 mp4 的东西，写进 webm 会直接报错
+  if (!opts.transparent) args.push("-movflags", "+faststart");
 
   if (opts.x264Threads !== undefined) {
     args.push("-threads", String(Math.max(1, Math.round(opts.x264Threads))));
@@ -450,9 +500,9 @@ function buildEncodeArgs(
       "-map",
       `[${AUDIO_OUT_LABEL}]`,
       "-c:a",
-      "aac",
+      opts.transparent ? "libopus" : "aac",
       "-b:a",
-      "192k",
+      opts.transparent ? "128k" : "192k",
       "-ar",
       "48000",
       "-ac",
@@ -512,7 +562,7 @@ export async function captureAndEncode(opts: PipelinedEncodeOptions): Promise<Ca
   const last = Math.max(first, Math.min(total, Math.round(opts.frameRange?.to ?? total)));
   const count = Math.max(1, last - first);
   const offsetMs = Math.round((opts.startOffsetSec ?? 0) * 1000);
-  const format: FrameFormat = opts.frameFormat ?? "jpeg";
+  const format: FrameFormat = opts.transparent ? "png" : (opts.frameFormat ?? "jpeg");
   const quality = opts.jpegQuality ?? 90;
   const ext = format === "jpeg" ? "jpg" : "png";
 
@@ -564,7 +614,7 @@ export async function captureAndEncode(opts: PipelinedEncodeOptions): Promise<Ca
   let done = 0;
   try {
     const page = await preparePage(browser, opts);
-    const cdp = await page.context().newCDPSession(page);
+    const cdp = await openCaptureSession(page, Boolean(opts.transparent));
     for (let i = first; i < last; i += 1) {
       throwIfAborted(opts.signal);
       // ffmpeg 提前挂了（参数不对、滤镜不存在）就别再白采
@@ -611,6 +661,42 @@ export async function captureAndEncode(opts: PipelinedEncodeOptions): Promise<Ca
   return { frames: done, ext };
 }
 
+export const SIZE_PRESETS = {
+  vertical: { width: 1080, height: 1920 },
+  square: { width: 1080, height: 1080 },
+  landscape: { width: 1920, height: 1080 },
+  portrait: { width: 1080, height: 1350 },
+} as const;
+
+export type SizePreset = keyof typeof SIZE_PRESETS;
+
+/** 预设 / 自定义宽高 → 实际视口。自定义宽高优先级最高 */
+export function resolveViewport(
+  preset: SizePreset | undefined,
+  width: number | undefined,
+  height: number | undefined,
+): { width: number; height: number } {
+  if (width && height) return { width, height };
+  const base = SIZE_PRESETS[preset ?? "vertical"];
+  return { width: width ?? base.width, height: height ?? base.height };
+}
+
+/**
+ * 多比例一次出：给了 presets 就逐份返回（tag 用于文件名后缀），
+ * 否则退回单份（自定义 width/height 优先，没有就用 size 预设）。
+ */
+export function planSizeTargets(
+  presets: SizePreset[] | undefined,
+  size: SizePreset | undefined,
+  width: number | undefined,
+  height: number | undefined,
+): { width: number; height: number; tag?: string }[] {
+  if (presets && presets.length > 0) {
+    return presets.map((p) => ({ ...SIZE_PRESETS[p], tag: p }));
+  }
+  return [{ ...resolveViewport(size, width, height), tag: undefined }];
+}
+
 /**
  * 把 total 帧切成 n 段连续区间（帧号 [from,to)）。
  * 多进程分片时每段各起一个浏览器 + 一个 ffmpeg 管道，最后无损拼接：
@@ -631,8 +717,7 @@ export function planShards(total: number, shards: number): { from: number; to: n
 }
 
 /** 给已完成的视频混入整轨音源（不重编码画面） */
-export async function muxAudio(opts: {
-  videoPath: string;
+export async function muxAudio(opts: {  videoPath: string;
   audioPath?: string;
   bgmPath?: string;
   bgmVolume?: number;
@@ -643,6 +728,8 @@ export async function muxAudio(opts: {
   fadeOutSec?: number;
   durationSec?: number;
   loudnormLufs?: number | false;
+  /** 目标是 webm（透明底片）时音频要用 libopus */
+  transparent?: boolean;
 }): Promise<void> {
   const hasVoice = Boolean(opts.audioPath);
   const hasBgm = Boolean(opts.bgmPath);
@@ -666,18 +753,17 @@ export async function muxAudio(opts: {
   args.push("-filter_complex", graph as string, "-map", `[${AUDIO_OUT_LABEL}]`);
   args.push(
     "-c:a",
-    "aac",
+    opts.transparent ? "libopus" : "aac",
     "-b:a",
-    "192k",
+    opts.transparent ? "128k" : "192k",
     "-ar",
     "48000",
     "-ac",
     "2",
     "-shortest",
-    "-movflags",
-    "+faststart",
-    opts.outputPath,
   );
+  if (!opts.transparent) args.push("-movflags", "+faststart");
+  args.push(opts.outputPath);
 
   const { code, stderr } = await run(resolveFfmpegPath(), args);
   if (code !== 0) throw new Error(`混音失败（exit ${code}）：${stderr.slice(-2000)}`);
@@ -911,4 +997,5 @@ export async function probeVideo(filePath: string): Promise<{
     : undefined;
   return { sizeBytes: stat.size, durationSec };
 }
+
 

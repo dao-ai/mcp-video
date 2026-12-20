@@ -56,7 +56,7 @@ MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能�
 它逐项实测并给出修法：
 
 - **Node.js** 版本是否 ≥ 20
-- **ffmpeg** 能否执行、版本行是否正常；`subtitles` / `ass` / `xfade` / `acrossfade` / `amix` 五个滤镜在不在（缺 `subtitles` 只是字幕烧录不可用，属于 ⚠️；缺 `xfade` 则转场直接不可用，属于 ❌）；`libx264` / `aac` 编码器
+- **ffmpeg** 能否执行、版本行是否正常；`subtitles` / `ass` / `xfade` / `acrossfade` / `amix` 五个滤镜在不在（缺 `subtitles` 只是字幕烧录不可用，属于 ⚠️；缺 `xfade` 则转场直接不可用，属于 ❌）；`libx264` / `aac` 编码器；透明底要用的 `libvpx-vp9` / `libopus`（缺了只是 ⚠️，不渲透明底不影响）
 - **ffprobe** 在不在（本服务不依赖它，缺了只是 ⚠️）
 - **浏览器**能否找到 Chrome/Edge
 - **成片输出目录、临时帧目录**能否真的写进去（临时写一个探针文件再删），以及剩余磁盘空间（< 2 GB 报 ⚠️）
@@ -70,7 +70,7 @@ MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能�
 智能体 → MCP 工具(render_video) → Playwright 驱动本机 Chrome
                                      ├─ 定位动画：window.__seek(tMs) / CSS 动画 / <video>
                                      ├─ 逐帧 JPEG 截图（帧号 000001.jpg …）
-                                     └─ ffmpeg 编码 → H.264 MP4（可混音轨）
+                                     └─ ffmpeg 编码 → H.264 MP4（可混音轨）／transparent 时 VP9 alpha webm
 ```
 
 ## 工具
@@ -334,7 +334,7 @@ node dist/index.js render --page /render/demo --duration 8 --fps 30 --size verti
 node dist/index.js still  --page /render/demo --at 1.5 --name cover     # 出静帧
 ```
 
-`--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --keep-frames`。`--bgm` 传一条音乐文件即可循环铺满全片，和 `--audio` 混成一条音轨（默认增益 0.25，约比人声低 12dB）。
+`--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --sizes --transparent --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --keep-frames`。`--bgm` 传一条音乐文件即可循环铺满全片，和 `--audio` 混成一条音轨（默认增益 0.25，约比人声低 12dB）。
 
 ## 客户端配置
 
@@ -466,6 +466,42 @@ Playwright 截一帧 → JPEG Buffer → 直接写进 ffmpeg 的 stdin（image2p
 - 字幕按分片时间窗切片（`prepareSubtitleFile` 的 `window`），跨片的一句会被正确平移，实测 1.5 s 处显示的仍是第二句。
 - `shards` 与 `workers` 互斥：走了分片就是每片 1 个页面；也不能同时 `keepFrames`（中间帧不落盘）。
 
+## 透明底视频（webm + alpha）
+
+要往实拍画面上叠的动画（贴片、口播角标、片头字），跑成带 alpha 的 webm：
+
+```jsonc
+{ "html": "…", "durationSec": 4, "transparent": true }   // → xxx.webm（VP9 + alpha）
+```
+
+```powershell
+node dist/index.js render --page ./scene.html --duration 4 --transparent --name overlay
+```
+
+- 采集端：CDP 把页面默认背景色的 alpha 设成 0，再用 CSS 把 `html/body/#__next/main` 的背景压成 `transparent`；编码端强制 PNG 帧（JPEG 没有 alpha）。
+- 编码：`libvpx-vp9` + `yuva420p`，`-b:v 0 -crf 28 -row-mt 1`，**必须 `-auto-alt-ref 0`**（开了 alt-ref 会把 alpha 平面吃掉）；webm 不能带 `-movflags +faststart`；有音频时用 `libopus 128k`（webm 不收 AAC）。
+- 透明底**不走分片**：分段拼接会打断 alpha 链，所以 `shards` 在 `transparent` 下自动收敛为 1，速度会比不透明同片长约慢 1 倍。
+- 播放注意：Alpha 只在支持 VP9 alpha 的播放器里可见（Chrome/Edge、剪映、AE/PR 导入 webm）；Safari/iOS 不支持，需要透明的话得另出 HEVC-alpha mp4，本服务暂不提供。
+- 实测（1080×1920 / 30 fps / 1 秒片）：采集 PNG 的 alpha 分布为 94.9% 全透明，成片 webm 解码后仍是 94.6% 全透明（`-c:v libvpx-vp9` 解码可见 alpha 平面）；带音轨时 `vp9 + opus 48 kHz`，响度 **−16.8 dB**（走 loudnorm）。
+
+## 多比例一次出（9:16 / 1:1 / 16:9）
+
+一份内容投三个平台，不用渲三次：
+
+```jsonc
+{ "html": "…", "durationSec": 15, "sizes": ["vertical", "square", "landscape"] }
+```
+
+```powershell
+node dist/index.js render --page ./scene.html --duration 15 --sizes vertical,square,landscape
+```
+
+- 可选值：`vertical`(1080×1920) / `square`(1080×1080) / `landscape`(1920×1080) / `portrait`(1080×1350)，按数组顺序渲染，文件名带 `-<预设>` 后缀；`sizes` 一旦给了，`size`/`width`/`height` 就不生效。
+- 每份**独立重排版字幕**：ASS 的字号、底边距都按该份高度缩放，方图/横版的字幕不会显得巨大或贴边。
+- 回执给多条 `resource_link`（每条一个成片），`outputPaths` 一并写进任务记录；失败或取消时全部半成品一起清。
+- 耗时约等于各份相加（同一时刻只渲一份，避免抢核）：1080×1920 + 1080×1080 + 1920×1080 各 60 帧，合计 30 s。
+- 与 `transparent` 可叠加，多份全是 webm。
+
 ## 测试与代码检查
 
 ```powershell
@@ -475,11 +511,11 @@ npm test            # 编译 test/ → .test-build，再用 node --test 跑全�
 ```
 
 - 测试用 Node 内置 `node:test`，不引 Jest/Vitest。用例写成 TypeScript，由 `tsconfig.test.json` 编到 `.test-build/`（已 gitignore），再交给 `node --test` 执行。
-- 54 个用例 / 13 个 suite，只测不碰机器资源的纯逻辑：
+- 58 个用例 / 14 个 suite，只测不碰机器资源的纯逻辑：
   - `test/subtitles.test.ts` — SRT/VTT 解析（乱序、BOM、CRLF、非法块）、窗口切片（平移、边界截断、<80 ms 残句丢弃）、ASS 生成（PlayRes、字号与底边距随高度缩放、花括号转义、`\N` 换行）、落盘与文件名清洗。
   - `test/cleanup.test.ts` — 配额/超期两刀、最新 N 个保护、dry-run 不动盘、非本服务文件名只计数不删、残留临时目录清理但保留 `jobs/`。
   - `test/audio.test.ts` — 滤镜图拼装：输入索引、ducking 开关、淡入淡出起止、`loudnorm` 与重采样顺序、浮点定点。
-  - `test/core.test.ts` — `slugify`、`isCancelled` 跨包判定、`TRANSITION_TYPES` 表完整性、`planShards` 切分（整除/除不尽/上限 4/片数不超过帧数）。
+  - `test/core.test.ts` — `slugify`、`isCancelled` 跨包判定、`TRANSITION_TYPES` 表完整性、`planShards` 切分（整除/除不尽/上限 4/片数不超过帧数）、`planSizeTargets` 多比例（单份回退、顺序与 tag、空数组、预设宽高均为偶数）。
 - 真实出片链路（Chrome + ffmpeg，慢且吃机器）不进单测，交给 `npm run e2e` 和 `e2e.yml` 里的 `ci-smoke`。
 - 坑：`node --test` 要传 glob，`node --test ".test-build/test/**/*.test.js"`；直接传目录会 `MODULE_NOT_FOUND`。
 
@@ -566,6 +602,8 @@ mcp-video/
 - 逐帧截图跑的是整机 CPU，边渲染边做重活会拖慢并影响每帧耗时
 - 页面里的 `position: fixed` 元素不会滚动，需要滚动动画时自己用 `transform` 模拟
 - 音频按整轨处理（含淡入淡出、ducking、响度归一化），不做逐帧波形对齐
+- 透明底只出 VP9 alpha 的 webm：Safari / iOS 不认，需要透明 mp4 得另走 HEVC-alpha（暂未实现）
+- 多比例一次出只支持 `vertical` / `square` / `landscape` / `portrait` 四个预设，任意自定义宽高只能单份出
 
 
 

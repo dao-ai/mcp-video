@@ -201,6 +201,22 @@ async function checkFfmpeg(): Promise<{ checks: Check[]; filters: string[] }> {
         },
   );
 
+  // 透明底 webm 只认 VP9 alpha + Opus，缺了这两个 transparent 直接跑不起来，单列一项
+  const alphaMissing = [
+    { name: "libvpx-vp9", why: "透明底视频" },
+    { name: "libopus", why: "webm 音轨" },
+  ].filter((e) => !new RegExp(`\\s${e.name}\\s`).test(encText));
+  checks.push(
+    alphaMissing.length === 0
+      ? { title: "透明底编码器", status: "ok", detail: "libvpx-vp9 / libopus 都在" }
+      : {
+          title: "透明底编码器",
+          status: "warn",
+          detail: `缺少：${alphaMissing.map((e) => `${e.name}（${e.why}）`).join("、")}`,
+          hint: "不渲透明底可以忽略；要渲就换带 libvpx 的完整版 ffmpeg（gyan / BtbN full build）。",
+        },
+  );
+
   return { checks, filters: want.map((w) => w.name) };
 }
 

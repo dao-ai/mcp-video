@@ -19,11 +19,15 @@ import {
   CancelledError,
   muxAudio,
   planShards,
+  planSizeTargets,
+  resolveViewport,
+  SIZE_PRESETS,
   probePageDuration,
   probeMediaDuration,
   probeVideo,
   TRANSITION_TYPES,
   type CaptureOptions,
+  type SizePreset,
 } from "./render.js";
 import { prepareSubtitleFile, subtitleFileName } from "./subtitles.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
@@ -34,15 +38,6 @@ import { resolveBaseUrl, resolveOutputDir, resolveWorkDir, slugify } from "./env
 // dist/index.js 在 dist/ 下，../package.json 就是包根，发布后同样成立。
 const pkg = createRequire(import.meta.url)("../package.json") as { version: string };
 const VERSION = pkg.version;
-
-const SIZE_PRESETS = {
-  vertical: { width: 1080, height: 1920 },
-  square: { width: 1080, height: 1080 },
-  landscape: { width: 1920, height: 1080 },
-  portrait: { width: 1080, height: 1350 },
-} as const;
-
-type SizePreset = keyof typeof SIZE_PRESETS;
 
 interface ResolvedTarget {
   url: string;
@@ -71,16 +66,6 @@ async function resolveTarget(args: { page?: string; html?: string }): Promise<Re
   }
   const base = resolveBaseUrl();
   return { url: `${base}${args.page.startsWith("/") ? args.page : `/${args.page}`}` };
-}
-
-function resolveViewport(
-  preset: SizePreset | undefined,
-  width: number | undefined,
-  height: number | undefined,
-): { width: number; height: number } {
-  if (width && height) return { width, height };
-  const base = SIZE_PRESETS[preset ?? "vertical"];
-  return { width: width ?? base.width, height: height ?? base.height };
 }
 
 function formatMB(bytes: number): string {
@@ -114,6 +99,8 @@ interface RenderJob {
   status: JobStatus;
   url: string;
   outputPath: string;
+  /** 多比例一次出时的全部成片（顺序与 sizes 一致）；单份时留空 */
+  outputPaths?: string[];
   createdAt: number;
   progress: { done: number; total: number };
   frames?: number;
@@ -200,10 +187,12 @@ function jobSummary(job: RenderJob): string {
     lines.push(`进度 ${job.progress.done}/${job.progress.total} 帧`);
   }
   if (job.status === "done") {
-    lines.push(
-      `${job.frames} 帧 · ${job.elapsedSec}s 渲染 · ${formatMB(job.sizeBytes ?? 0)}`,
-      job.outputPath,
-    );
+    lines.push(`${job.frames} 帧 · ${job.elapsedSec}s 渲染 · ${formatMB(job.sizeBytes ?? 0)}`);
+    if (job.outputPaths && job.outputPaths.length > 1) {
+      lines.push(...job.outputPaths);
+    } else {
+      lines.push(job.outputPath);
+    }
   }
   if (job.status === "cancelled") lines.push(job.error ?? "已按请求取消，中间产物已清理。");
   if (job.status === "error") lines.push(job.error ?? "未知错误");
@@ -233,6 +222,7 @@ async function renderSharded(o: {
     fadeOut?: number;
     loudnorm?: number | false;
   };
+  transparent?: boolean;
   signal?: AbortSignal;
 }): Promise<{ frames: number; ext: "jpg" | "png" }> {
   await fs.rm(o.shardDir, { recursive: true, force: true });
@@ -302,6 +292,7 @@ async function renderSharded(o: {
       fadeOutSec: o.audio.fadeOut,
       durationSec: o.durationSec,
       loudnormLufs: o.audio.loudnorm,
+      transparent: o.transparent,
     });
   } else {
     await fs.rename(concatPath, o.outputPath).catch(async () => {
@@ -537,30 +528,37 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
   }
 
   const stamp = Date.now();
-  const outputPath = path.join(outputDir, `${slugify(name)}-${stamp}.mp4`);
+  const transparent = Boolean(flags["transparent"]);
+  const sizesArg = asString("sizes");
+  const cliSizes = planSizeTargets(
+    sizesArg
+      ? sizesArg
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean) as SizePreset[]
+      : undefined,
+    size,
+    width,
+    height,
+  );
+  const ext = transparent ? "webm" : "mp4";
+  const outputPaths = cliSizes.map((s) =>
+    path.join(outputDir, `${slugify(name)}${s.tag ? `-${s.tag}` : ""}-${stamp}.${ext}`),
+  );
   const framesDir = path.join(resolveWorkDir(), `cli-${stamp}`);
   const subtitleDir = path.join(resolveWorkDir(), `subs-cli-${stamp}`);
   const shardDir = path.join(resolveWorkDir(), `shard-cli-${stamp}`);
   const startedAt = Date.now();
 
-  let subtitleFile: string | undefined;
   const subtitlesArg = asString("subtitles");
-  if (subtitlesArg) {
-    subtitleFile = await prepareSubtitleFile({
-      filePath: subtitlesArg,
-      font: asString("subtitle-font"),
-      width,
-      height,
-      outDir: subtitleDir,
-      fileName: subtitleFileName("subs"),
-    });
-  }
 
-  // 每片至少 60 帧才值回浏览器启动开销
-  const shardCount = Math.min(
-    Math.round(asNumber("shards") ?? 1),
-    Math.max(1, Math.floor(Math.round(durationSec * fps) / 60)),
-  );
+  // 每片至少 60 帧才值回浏览器启动开销；透明底走 alpha 链，不分片
+  const shardCount = transparent
+    ? 1
+    : Math.min(
+        Math.round(asNumber("shards") ?? 1),
+        Math.max(1, Math.floor(Math.round(durationSec * fps) / 60)),
+      );
 
   const cliAudio: Parameters<typeof renderSharded>[0]["audio"] = {
     audioPath: asString("audio"),
@@ -577,74 +575,117 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
     console.error(`  采集 ${done}/${total} 帧`);
   };
 
-  let result: { frames: number; ext: "jpg" | "png" };
-  if (shardCount > 1 && !flags["keep-frames"]) {
-    // 分片并行：每片一个浏览器 + 一个 ffmpeg 管道，最后无损拼接再混音
-    result = await renderSharded({
-      plan: planShards(Math.round(durationSec * fps), shardCount),
-      capture: { url, width, height, durationSec, fps, framesDir, waitSelector, workers: 1, onProgress: cliProgress },
-      outputPath,
-      shardDir,
-      crf: asNumber("crf"),
-      durationSec,
-      subtitle: subtitlesArg
-        ? { filePath: subtitlesArg, font: asString("subtitle-font"), outDir: subtitleDir, width, height }
-        : undefined,
-      audio: cliAudio,
-    });
-  } else {
-    result = await captureFrames({
-      url,
-      width,
-      height,
-      durationSec,
-      fps,
-      framesDir,
-      waitSelector,
-      workers: Math.round(asNumber("workers") ?? 1),
-      onProgress: cliProgress,
-    }).catch(async (err) => {
-      if (!flags["keep-frames"]) await fs.rm(framesDir, { recursive: true, force: true }).catch(() => undefined);
-      throw err;
-    });
-  }
-
   try {
-    if (shardCount <= 1 || flags["keep-frames"]) {
-      await encodeFrames({
-        framesDir,
-        ext: result.ext,
-        fps,
-        outputPath,
-        crf: asNumber("crf"),
-        audioPath: cliAudio.audioPath,
-        audioVolume: cliAudio.audioVolume,
-        bgmPath: cliAudio.bgmPath,
-        bgmVolume: cliAudio.bgmVolume,
-        audioFadeIn: cliAudio.fadeIn,
-        audioFadeOut: cliAudio.fadeOut,
-        bgmDuck: cliAudio.bgmDuck,
-        loudnorm: cliAudio.loudnorm,
-        audioDurationSec: durationSec,
-        subtitleFile,
-      });
+    let framesTotalOut = 0;
+    const outputs: { output: string; width: number; height: number; frames: number; sizeBytes: number }[] = [];
+
+    for (let si = 0; si < cliSizes.length; si += 1) {
+      const { width: w, height: h, tag } = cliSizes[si];
+      const outPath = outputPaths[si];
+      const suffix = tag ? `-${tag}` : "";
+      const framesDirForSize = `${framesDir}${suffix}`;
+      const sizeSubtitle = subtitlesArg
+        ? await prepareSubtitleFile({
+            filePath: subtitlesArg,
+            font: asString("subtitle-font"),
+            width: w,
+            height: h,
+            outDir: subtitleDir,
+            fileName: subtitleFileName(`subs${suffix}`),
+          })
+        : undefined;
+
+      let result: { frames: number; ext: "jpg" | "png" };
+      if (shardCount > 1 && !flags["keep-frames"]) {
+        // 分片并行：每片一个浏览器 + 一个 ffmpeg 管道，最后无损拼接再混音
+        result = await renderSharded({
+          plan: planShards(Math.round(durationSec * fps), shardCount),
+          capture: {
+            url,
+            width: w,
+            height: h,
+            durationSec,
+            fps,
+            framesDir: framesDirForSize,
+            waitSelector,
+            workers: 1,
+            transparent,
+            onProgress: cliProgress,
+          },
+          outputPath: outPath,
+          shardDir: `${shardDir}${suffix}`,
+          crf: asNumber("crf"),
+          durationSec,
+          subtitle: subtitlesArg
+            ? { filePath: subtitlesArg, font: asString("subtitle-font"), outDir: subtitleDir, width: w, height: h }
+            : undefined,
+          audio: cliAudio,
+        });
+      } else {
+        result = await captureFrames({
+          url,
+          width: w,
+          height: h,
+          durationSec,
+          fps,
+          framesDir: framesDirForSize,
+          waitSelector,
+          workers: Math.round(asNumber("workers") ?? 1),
+          transparent,
+          onProgress: cliProgress,
+        }).catch(async (err) => {
+          if (!flags["keep-frames"]) {
+            await fs.rm(framesDirForSize, { recursive: true, force: true }).catch(() => undefined);
+          }
+          throw err;
+        });
+      }
+
+      if (shardCount <= 1 || flags["keep-frames"]) {
+        await encodeFrames({
+          framesDir: framesDirForSize,
+          ext: result.ext,
+          fps,
+          outputPath: outPath,
+          crf: asNumber("crf"),
+          transparent,
+          audioPath: cliAudio.audioPath,
+          audioVolume: cliAudio.audioVolume,
+          bgmPath: cliAudio.bgmPath,
+          bgmVolume: cliAudio.bgmVolume,
+          audioFadeIn: cliAudio.fadeIn,
+          audioFadeOut: cliAudio.fadeOut,
+          bgmDuck: cliAudio.bgmDuck,
+          loudnorm: cliAudio.loudnorm,
+          audioDurationSec: durationSec,
+          subtitleFile: sizeSubtitle,
+        });
+      }
+
+      if (!flags["keep-frames"]) {
+        await fs.rm(framesDirForSize, { recursive: true, force: true }).catch(() => undefined);
+      }
+      const info = await probeVideo(outPath);
+      framesTotalOut += result.frames;
+      outputs.push({ output: outPath, width: w, height: h, frames: result.frames, sizeBytes: info.sizeBytes });
     }
 
-    const info = await probeVideo(outputPath);
     const elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
 
     console.log(
       JSON.stringify(
         {
           ok: true,
-          output: outputPath,
+          output: outputs[0].output,
+          outputs,
           url,
+          transparent,
           width,
           height,
           fps,
           durationSec,
-          frames: result.frames,
-          sizeBytes: info.sizeBytes,
+          frames: framesTotalOut,
+          sizeBytes: outputs.reduce((sum, o) => sum + o.sizeBytes, 0),
           elapsedSec,
         },
         null,
@@ -750,6 +791,20 @@ server.registerTool(
         .describe("尺寸预设：vertical=1080x1920（抖音）、square=1080x1080、landscape=1920x1080、portrait=1080x1350（小红书）。默认 vertical。"),
       width: z.number().int().min(64).max(4096).optional().describe("自定义宽度，需与 height 同时给"),
       height: z.number().int().min(64).max(4096).optional().describe("自定义高度，需与 width 同时给"),
+      sizes: z
+        .array(z.enum(["vertical", "square", "landscape", "portrait"]))
+        .min(2)
+        .max(4)
+        .optional()
+        .describe(
+          "一次出多份不同比例（顺序即渲染顺序）：抖音 9:16 + 公众号横版 + 方图，一份内容三处投。给了它 size/width/height 就不生效",
+        ),
+      transparent: z
+        .boolean()
+        .optional()
+        .describe(
+          "透明底视频：输出 .webm（VP9 + alpha，可直接叠在实拍上），页面背景强制透明。透明底不走分片、难度较慢，没有音频时最干净",
+        ),
       durationSec: z
         .number()
         .min(0.2)
@@ -845,19 +900,29 @@ server.registerTool(
     }
     const stamp = Date.now();
     const id = `r${stamp.toString(36)}`;
-    const outputPath = path.join(resolveOutputDir(), `${slugify(args.name ?? "video")}-${stamp}.mp4`);
+    const baseName = slugify(args.name ?? "video");
+    // 多比例一次出：给了 sizes 就按顺序各渲一份，文件名带比例后缀；否则就是单份
+    const sizeList = planSizeTargets(args.sizes, args.size, args.width, args.height);
+    const ext = args.transparent ? "webm" : "mp4";
+    const outputPaths = sizeList.map((s) =>
+      path.join(resolveOutputDir(), `${baseName}${s.tag ? `-${s.tag}` : ""}-${stamp}.${ext}`),
+    );
+    const outputPath = outputPaths[0];
     const framesDir = path.join(resolveWorkDir(), `frames-${id}`);
     const subtitleDir = path.join(resolveWorkDir(), `subs-${id}`);
     const shardDir = path.join(resolveWorkDir(), `shard-${id}`);
+    const subtitleSource = {
+      text: args.subtitles,
+      filePath: args.subtitlesPath,
+      font: args.subtitleFont,
+    };
 
-    // 字幕在建任务前就备好：解析失败要立刻报错，别让用户等一轮渲染才发现
+    // 字幕在建任务前先校验一次（解析失败要立刻报错），按第一份尺寸生成一份
     let subtitleFile: string | undefined;
     if (args.subtitles || args.subtitlesPath) {
       try {
         subtitleFile = await prepareSubtitleFile({
-          text: args.subtitles,
-          filePath: args.subtitlesPath,
-          font: args.subtitleFont,
+          ...subtitleSource,
           width,
           height,
           outDir: subtitleDir,
@@ -869,39 +934,14 @@ server.registerTool(
     }
 
     const controller = new AbortController();
-    const capture: CaptureOptions = {
-      url: target.url,
-      width,
-      height,
-      durationSec,
-      fps,
-      framesDir,
-      waitSelector: args.waitSelector,
-      hideSelectors: args.hideSelectors,
-      startOffsetSec: args.startOffsetSec,
-      workers: args.workers ?? 1,
-      signal: controller.signal,
-      onProgress: (done, total) => {
-        job.progress = { done, total };
-        // 规范：只有客户端在 _meta.progressToken 里要了进度，才允许回通知
-        const progressToken = extra?._meta?.progressToken;
-        if (progressToken === undefined) return;
-        const step = Math.max(1, Math.round(total / 5));
-        if (done !== total && done % step !== 0) return;
-        void extra.sendNotification({
-          method: "notifications/progress",
-          params: { progressToken, progress: done, total, message: `采集 ${done}/${total} 帧` },
-        });
-      },
-    };
-
     const job: RenderJob = {
       id,
       status: "queued",
       url: target.url,
       outputPath,
+      outputPaths: outputPaths.length > 1 ? outputPaths : undefined,
       createdAt: stamp,
-      progress: { done: 0, total: Math.round(durationSec * fps) },
+      progress: { done: 0, total: Math.round(durationSec * fps) * sizeList.length },
       audioPath: args.audioPath,
       controller,
       done: Promise.resolve(),
@@ -920,7 +960,8 @@ server.registerTool(
         // 分片并行：把帧切成 N 段连续区间，每段各起一个浏览器 + 一个 ffmpeg 管道，最后无损拼接。
         // 每片至少 60 帧（2 秒）才值得多起一个浏览器：短片的浏览器启动开销比省下的时间还多。
         const framesTotal = Math.round(durationSec * fps);
-        const requestedShards = args.shards ?? 1;
+        // 透明底走 VP9 alpha，分片拼接会打断 alpha 链，固定单进程
+        const requestedShards = args.transparent ? 1 : (args.shards ?? 1);
         const shardPlan = usePipeline
           ? planShards(
               framesTotal,
@@ -928,76 +969,137 @@ server.registerTool(
             )
           : [{ from: 0, to: framesTotal }];
         const useShards = shardPlan.length > 1;
-        const encodeOpts = {
-          outputPath,
-          crf: args.crf,
-          audioPath: args.audioPath,
-          audioVolume: args.audioVolume,
-          bgmPath: args.bgmPath,
-          bgmVolume: args.bgmVolume,
-          bgmDuck: args.duckBgm,
-          audioFadeIn: args.audioFadeIn,
-          audioFadeOut: args.audioFadeOut,
-          loudnorm: args.loudnorm,
-          audioDurationSec: durationSec,
-          subtitleFile,
-        };
-        let captureResult: { frames: number; ext: "jpg" | "png" };
-        if (useShards) {
-          captureResult = await renderSharded({
-            plan: shardPlan,
-            capture,
-            outputPath,
-            shardDir,
-            crf: args.crf,
-            durationSec,
-            subtitle: {
-              text: args.subtitles,
-              filePath: args.subtitlesPath,
-              font: args.subtitleFont,
+        const sizeCount = sizeList.length;
+        let framesDone = 0;
+
+        for (let si = 0; si < sizeList.length; si += 1) {
+          const { width: w, height: h, tag } = sizeList[si];
+          const outPath = outputPaths[si];
+          const suffix = tag ? `-${tag}` : "";
+
+          // 每份尺寸的字幕要按该尺寸重新排版（字号、边距都随高度缩放）
+          let sizeSubtitle = subtitleFile;
+          if (subtitleSource.text || subtitleSource.filePath) {
+            sizeSubtitle = await prepareSubtitleFile({
+              ...subtitleSource,
+              width: w,
+              height: h,
               outDir: subtitleDir,
-              width,
-              height,
-            },
-            audio: {
-              audioPath: args.audioPath,
-              audioVolume: args.audioVolume,
-              bgmPath: args.bgmPath,
-              bgmVolume: args.bgmVolume,
-              bgmDuck: args.duckBgm,
-              fadeIn: args.audioFadeIn,
-              fadeOut: args.audioFadeOut,
-              loudnorm: args.loudnorm,
-            },
-            signal: controller.signal,
-          });
-        } else if (usePipeline) {
-          captureResult = await captureAndEncode({ ...capture, ...encodeOpts });
-        } else {
-          captureResult = await captureFrames(capture);
-        }
-        const captureMs = Date.now() - startedAt;
-        if (!usePipeline) {
-          await encodeFrames({
-            framesDir,
-            ext: captureResult.ext,
+              fileName: subtitleFileName(`subs${suffix}`),
+            });
+          }
+
+          const capture: CaptureOptions = {
+            url: target.url,
+            width: w,
+            height: h,
+            durationSec,
             fps,
-            ...encodeOpts,
+            framesDir: `${framesDir}${suffix}`,
+            waitSelector: args.waitSelector,
+            hideSelectors: args.hideSelectors,
+            startOffsetSec: args.startOffsetSec,
+            workers: args.workers ?? 1,
+            transparent: args.transparent,
             signal: controller.signal,
-          });
+            onProgress: (done, _total) => {
+              job.progress = {
+                done: si * framesTotal + done,
+                total: framesTotal * sizeCount,
+              };
+              // 规范：只有客户端在 _meta.progressToken 里要了进度，才允许回通知
+              const progressToken = extra?._meta?.progressToken;
+              if (progressToken === undefined) return;
+              const step = Math.max(1, Math.round(job.progress.total / 5));
+              if (job.progress.done !== job.progress.total && job.progress.done % step !== 0) return;
+              void extra.sendNotification({
+                method: "notifications/progress",
+                params: {
+                  progressToken,
+                  progress: job.progress.done,
+                  total: job.progress.total,
+                  message: `${sizeCount > 1 ? `第 ${si + 1}/${sizeCount} 份 · ` : ""}采集 ${done}/${framesTotal} 帧`,
+                },
+              });
+            },
+          };
+          const encodeOpts = {
+            outputPath: outPath,
+            crf: args.crf,
+            transparent: args.transparent,
+            audioPath: args.audioPath,
+            audioVolume: args.audioVolume,
+            bgmPath: args.bgmPath,
+            bgmVolume: args.bgmVolume,
+            bgmDuck: args.duckBgm,
+            audioFadeIn: args.audioFadeIn,
+            audioFadeOut: args.audioFadeOut,
+            loudnorm: args.loudnorm,
+            audioDurationSec: durationSec,
+            subtitleFile: sizeSubtitle,
+          };
+          const shardDirForSize = `${shardDir}${suffix}`;
+          const stepStart = Date.now();
+          let captureResult: { frames: number; ext: "jpg" | "png" };
+          if (useShards) {
+            captureResult = await renderSharded({
+              plan: shardPlan,
+              capture,
+              outputPath: outPath,
+              shardDir: shardDirForSize,
+              crf: args.crf,
+              durationSec,
+              subtitle: {
+                text: args.subtitles,
+                filePath: args.subtitlesPath,
+                font: args.subtitleFont,
+                outDir: subtitleDir,
+                width: w,
+                height: h,
+              },
+              audio: {
+                audioPath: args.audioPath,
+                audioVolume: args.audioVolume,
+                bgmPath: args.bgmPath,
+                bgmVolume: args.bgmVolume,
+                bgmDuck: args.duckBgm,
+                fadeIn: args.audioFadeIn,
+                fadeOut: args.audioFadeOut,
+                loudnorm: args.loudnorm,
+              },
+              transparent: args.transparent,
+              signal: controller.signal,
+            });
+            await fs.rm(shardDirForSize, { recursive: true, force: true }).catch(() => undefined);
+          } else if (usePipeline) {
+            captureResult = await captureAndEncode({ ...capture, ...encodeOpts });
+          } else {
+            captureResult = await captureFrames(capture);
+            await encodeFrames({
+              framesDir: capture.framesDir,
+              ext: captureResult.ext,
+              fps,
+              ...encodeOpts,
+              signal: controller.signal,
+            });
+          }
+          framesDone += captureResult.frames;
+          if (!args.keepFrames) {
+            await fs.rm(capture.framesDir, { recursive: true, force: true }).catch(() => undefined);
+          }
+          console.error(
+            `[mcp-video] ${id}${suffix} ${w}x${h} ${captureResult.frames} 帧 ` +
+              `${((Date.now() - stepStart) / 1000).toFixed(1)}s` +
+              (useShards ? `（${shardPlan.length} 分片）` : usePipeline ? "（边采边编）" : ""),
+          );
         }
-        console.error(
-          usePipeline
-            ? `[mcp-video] ${id} ${useShards ? `${shardPlan.length} 分片` : "边采边编"} ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s（含编码与拼接）`
-            : `[mcp-video] ${id} 采集 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s，编码 ${((Date.now() - startedAt - captureMs) / 1000).toFixed(1)}s`,
-        );
-        const info = await probeVideo(outputPath);
-        job.frames = captureResult.frames;
-        job.sizeBytes = info.sizeBytes;
+
+        const infos = await Promise.all(outputPaths.map((p) => probeVideo(p)));
+        job.frames = framesDone;
+        job.sizeBytes = infos.reduce((sum, i) => sum + i.sizeBytes, 0);
         job.elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
         job.status = "done";
-        if (!args.keepFrames) await fs.rm(framesDir, { recursive: true, force: true });
-        else console.error(`[mcp-video] 中间帧保留在 ${framesDir}`);
+        if (args.keepFrames) console.error(`[mcp-video] 中间帧保留在 ${framesDir}*`);
       } catch (err) {
         if (isCancelled(err)) {
           job.status = "cancelled";
@@ -1009,11 +1111,16 @@ server.registerTool(
         // 取消/失败都要收拾帧序列：一次 30 秒片的帧能到几百 MB
         if (!args.keepFrames) {
           await fs.rm(framesDir, { recursive: true, force: true }).catch(() => undefined);
+          for (const s of sizeList) {
+            if (s.tag) await fs.rm(`${framesDir}-${s.tag}`, { recursive: true, force: true }).catch(() => undefined);
+          }
         } else {
-          console.error(`[mcp-video] 渲染失败，中间帧保留在 ${framesDir}`);
+          console.error(`[mcp-video] 渲染失败，中间帧保留在 ${framesDir}*`);
         }
         // 取消时顺手删掉可能残留的半成品文件
-        if (job.status === "cancelled") await fs.rm(outputPath, { force: true }).catch(() => undefined);
+        if (job.status === "cancelled") {
+          for (const p of outputPaths) await fs.rm(p, { force: true }).catch(() => undefined);
+        }
       } finally {
         if (holdingSlot) releaseSlot();
         // 字幕中间文件与分片分段跟着帧一起收掉
@@ -1049,16 +1156,25 @@ server.registerTool(
       };
     }
 
+    const mimeType = args.transparent ? "video/webm" : "video/mp4";
     return {
       content: [
-        { type: "text", text: `${jobSummary(job)}\n音轨：${args.audioPath ?? (args.bgmPath ? "仅 BGM" : "无")} · 字幕：${subtitleFile ? "已烧录" : "无"}${(args.shards ?? 1) > 1 ? ` · ${args.shards} 分片并行` : ""}` },
         {
-          type: "resource_link",
-          uri: fileUri(outputPath),
-          name: path.basename(outputPath),
-          mimeType: "video/mp4",
-          description: `渲染自 ${target.url}`,
+          type: "text",
+          text:
+            `${jobSummary(job)}\n` +
+            `音轨：${args.audioPath ?? (args.bgmPath ? "仅 BGM" : "无")} · 字幕：${subtitleFile ? "已烧录" : "无"}` +
+            (args.transparent ? " · 透明底 webm（VP9 alpha）" : "") +
+            ((args.shards ?? 1) > 1 ? ` · ${args.shards} 分片并行` : "") +
+            (sizeList.length > 1 ? ` · ${sizeList.length} 份比例：${sizeList.map((s) => `${s.width}x${s.height}`).join(" / ")}` : ""),
         },
+        ...outputPaths.map((p) => ({
+          type: "resource_link" as const,
+          uri: fileUri(p),
+          name: path.basename(p),
+          mimeType,
+          description: `渲染自 ${target.url}`,
+        })),
       ],
     };
   },
@@ -2118,7 +2234,7 @@ async function main() {
         "  node dist/index.js clean --dry-run    （清理配额演练：先看会删什么）",
         "  node dist/index.js clean              （按 配额/保留天数 真删，保底留最新 10 个）",
         "",
-        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --shards --subtitles --subtitle-font --wait-selector --workers --keep-frames",
+        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --sizes(vertical,square,landscape 逗号分隔，多比例一次出) --transparent(透明底 webm) --name --out-dir --crf --audio --volume --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --shards --subtitles --subtitle-font --wait-selector --workers --keep-frames",
         "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",
         "命令行的 clean 参数：--dry-run --quota-gb --days --keep-latest --json",
         "",

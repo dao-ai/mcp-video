@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { slugify } from "../src/env.js";
-import { isCancelled, CancelledError, planShards, TRANSITION_TYPES } from "../src/render.js";
+import {
+  isCancelled,
+  CancelledError,
+  planShards,
+  planSizeTargets,
+  SIZE_PRESETS,
+  TRANSITION_TYPES,
+} from "../src/render.js";
 
 describe("slugify", () => {
   it("空格与路径非法字符换成短横线", () => {
@@ -74,5 +81,42 @@ describe("转场类型", () => {
       assert.ok((TRANSITION_TYPES as readonly string[]).includes(name), `缺少 ${name}`);
     }
     assert.equal(new Set(TRANSITION_TYPES).size, TRANSITION_TYPES.length);
+  });
+});
+
+describe("多比例一次出", () => {
+  it("不给 sizes 时退回单份，自定义宽高优先于预设", () => {
+    assert.deepEqual(planSizeTargets(undefined, "square", undefined, undefined), [
+      { width: 1080, height: 1080, tag: undefined },
+    ]);
+    assert.deepEqual(planSizeTargets(undefined, "vertical", 720, 1280), [
+      { width: 720, height: 1280, tag: undefined },
+    ]);
+  });
+
+  it("按给定顺序逐份出，tag 就是预设名（拿来做文件名后缀）", () => {
+    assert.deepEqual(planSizeTargets(["vertical", "square", "landscape"], undefined, undefined, undefined), [
+      { width: 1080, height: 1920, tag: "vertical" },
+      { width: 1080, height: 1080, tag: "square" },
+      { width: 1920, height: 1080, tag: "landscape" },
+    ]);
+  });
+
+  it("sizes 只给一个也照它来，空数组等同没给", () => {
+    assert.deepEqual(planSizeTargets(["portrait"], undefined, undefined, undefined), [
+      { width: 1080, height: 1350, tag: "portrait" },
+    ]);
+    assert.deepEqual(planSizeTargets([], "landscape", undefined, undefined), [
+      { width: 1920, height: 1080, tag: undefined },
+    ]);
+  });
+
+  it("四个预设都不重复，宽高都是偶数（x264 / VP9 都要求）", () => {
+    const views = Object.values(SIZE_PRESETS);
+    for (const v of views) {
+      assert.equal(v.width % 2, 0);
+      assert.equal(v.height % 2, 0);
+    }
+    assert.equal(new Set(views.map((v) => `${v.width}x${v.height}`)).size, views.length);
   });
 });
