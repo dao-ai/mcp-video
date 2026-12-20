@@ -479,6 +479,11 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
       audioVolume: asNumber("volume"),
       bgmPath: asString("bgm"),
       bgmVolume: asNumber("bgm-volume"),
+      audioFadeIn: asNumber("audio-fade-in"),
+      audioFadeOut: asNumber("audio-fade-out"),
+      bgmDuck: flags["no-duck"] ? false : undefined,
+      loudnorm: flags["no-loudnorm"] ? false : asNumber("loudnorm"),
+      audioDurationSec: durationSec,
       subtitleFile,
     });
 
@@ -619,6 +624,16 @@ server.registerTool(
         .optional()
         .describe("背景音乐绝对路径，会自动循环铺满全片并与音轨混成单轨"),
       bgmVolume: z.number().min(0).max(2).optional().describe("背景音乐音量倍数，默认 0.25（比人声低约 11dB）"),
+      duckBgm: z
+        .boolean()
+        .optional()
+        .describe("有旁白时自动压低 BGM（ducking），默认 true。纯 BGM 片无效"),
+      audioFadeIn: z.number().min(0).max(10).optional().describe("开场淡入秒数，默认 0.3；0 关闭"),
+      audioFadeOut: z.number().min(0).max(10).optional().describe("结尾淡出秒数，默认 0.5；0 关闭"),
+      loudnorm: z
+        .union([z.number().min(-30).max(-5), z.literal(false)])
+        .optional()
+        .describe("响度归一化目标 LUFS，默认 -14（抖音/B站等平台标准）；false 关闭"),
       subtitles: z
         .string()
         .optional()
@@ -757,6 +772,11 @@ server.registerTool(
           audioVolume: args.audioVolume,
           bgmPath: args.bgmPath,
           bgmVolume: args.bgmVolume,
+          bgmDuck: args.duckBgm,
+          audioFadeIn: args.audioFadeIn,
+          audioFadeOut: args.audioFadeOut,
+          loudnorm: args.loudnorm,
+          audioDurationSec: durationSec,
           subtitleFile,
         };
         const captureResult = usePipeline
@@ -898,6 +918,12 @@ server.registerTool(
         .optional()
         .describe("整片音轨绝对路径（各段都没配音轨时才生效）"),
       audioVolume: z.number().min(0).max(4).optional(),
+      audioFadeIn: z.number().min(0).max(10).optional().describe("整片音轨开头淡入秒数，默认 0.3；0 关闭"),
+      audioFadeOut: z.number().min(0).max(10).optional().describe("整片音轨结尾淡出秒数，默认 0.5；0 关闭"),
+      loudnorm: z
+        .union([z.number().min(-30).max(-5), z.literal(false)])
+        .optional()
+        .describe("整片响度归一化目标 LUFS，默认 -14；false 关闭。只在整片音轨模式生效"),
       subtitles: z
         .string()
         .optional()
@@ -1071,6 +1097,12 @@ server.registerTool(
               audioVolume: args.audioVolume,
               silenceSec: hasSegmentAudio && !seg.audioPath ? seg.durationSec : undefined,
               trimSec: seg.durationSec,
+              // 分镜逐段不做淡入淡出：每段都淡一下，成片会一段一顿
+              audioFadeIn: 0,
+              audioFadeOut: 0,
+              // 响度归一化逐段做会让音量在段与段之间跳，整体拼完再归一
+              loudnorm: false as const,
+              audioDurationSec: seg.durationSec,
               subtitleFile: segSubtitle,
             };
 
@@ -1125,11 +1157,18 @@ server.registerTool(
         }
 
         if (args.audioPath && !hasSegmentAudio) {
+          // 整片混音：淡入淡出与响度归一化在这一步统一做（分段编码时全部关掉）。
+          // 片长直接量拼好的成片，转场吃掉的那点时长也算得准。
+          const concatSec = await probeMediaDuration(concatPath).catch(() => undefined);
           await muxAudio({
             videoPath: concatPath,
             audioPath: args.audioPath,
             outputPath,
             volume: args.audioVolume,
+            fadeInSec: args.audioFadeIn,
+            fadeOutSec: args.audioFadeOut,
+            durationSec: concatSec ?? segs.reduce((sum, s) => sum + s.durationSec, 0),
+            loudnormLufs: args.loudnorm,
           });
         } else {
           await fs.rename(concatPath, outputPath).catch(async () => {
@@ -1707,7 +1746,7 @@ server.registerResource(
           "3. 不要用 `setTimeout` / `Date.now()` / `Math.random()` 驱动画面；随机值用固定种子哈希。",
           "4. 字体与图片会自动等待就绪；有异步图表时用 `waitSelector` 兜底。",
           "5. 先 `render_still` 给用户确认构图，再 `render_video` 出片。",
-          "6. 配乐直接把音频绝对路径传给 `audioPath`，会混成单轨 MP4。",
+          "6. 配乐直接把音频绝对路径传给 `audioPath`，会混成单轨 MP4；默认带 0.3 秒淡入、0.5 秒淡出、−14 LUFS 响度归一化，配了 `bgmPath` 时人声出现会自动压低 BGM，一般不用再调。",
           "7. 时长超过 15 秒时用 `waitSec` 小一点，先拿 jobId 再用 get_render 轮询。",
         ].join("\n"),
       },
@@ -1884,7 +1923,7 @@ async function main() {
         "  node dist/index.js clean --dry-run    （清理配额演练：先看会删什么）",
         "  node dist/index.js clean              （按 配额/保留天数 真删，保底留最新 10 个）",
         "",
-        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --keep-frames",
+        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --subtitles --subtitle-font --wait-selector --workers --keep-frames",
         "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",
         "命令行的 clean 参数：--dry-run --quota-gb --days --keep-latest --json",
         "",

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { resolveBrowserPath, resolveFfmpegPath } from "./env.js";
+import { AUDIO_OUT_LABEL, buildAudioGraph } from "./audio.js";
 
 export type FrameFormat = "jpeg" | "png";
 
@@ -90,6 +91,16 @@ export interface EncodeOptions {
   bgmPath?: string;
   /** 背景音乐线性增益，默认 0.12（约 -18dB） */
   bgmVolume?: number;
+  /** 旁白/整轨淡入秒数，默认 0.3；0 关闭 */
+  audioFadeIn?: number;
+  /** 尾音淡出秒数，默认 0.5；0 关闭（分段编码时一律给 0） */
+  audioFadeOut?: number;
+  /** 有旁白时压低 BGM，默认 true */
+  bgmDuck?: boolean;
+  /** 响度归一化目标 LUFS，默认 -14；false 关闭 */
+  loudnorm?: number | false;
+  /** 片长（秒），淡出起点按它算。不给就只做淡入 */
+  audioDurationSec?: number;
   /** 没有音轨但需要统一音频流时，补一条等长静音（分段拼接时用） */
   silenceSec?: number;
   /** 强制截到精确时长，避免 AAC 帧填充导致分段时长累积漂移 */
@@ -404,55 +415,29 @@ function buildEncodeArgs(
   args.push(filters.join(","));
   args.push("-r", String(opts.fps), "-movflags", "+faststart");
 
-  if (opts.audioPath || opts.silenceSec) {
-    if (opts.bgmPath) {
-      const bgmVol = opts.bgmVolume ?? 0.25;
-      const fadeOut = opts.trimSec
-        ? `,afade=t=out:st=${Math.max(0, opts.trimSec - 2.5).toFixed(2)}:d=2.5`
-        : "";
-      args.push(
-        "-filter_complex",
-        `[1:a]volume=${opts.audioVolume ?? 1}[a1];` +
-          `[2:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${bgmVol},` +
-          `afade=t=in:st=0:d=1.5${fadeOut}[a2];` +
-          `[a1][a2]amix=inputs=2:duration=first:normalize=0[aout]`,
-        "-map",
-        "0:v:0",
-        "-map",
-        "[aout]",
-      );
-    }
-    args.push(
-      "-c:a",
-      "aac",
-      "-b:a",
-      "192k",
-      "-ar",
-      "48000",
-      "-ac",
-      "2",
-      "-shortest",
-    );
-    if (!opts.bgmPath && opts.audioVolume !== undefined && opts.audioVolume !== 1) {
-      args.push("-af", `volume=${opts.audioVolume}`);
-    }
-  }
-
-  // 只有垫乐、没有旁白（纯字卡版）：bgm 是 -stream_loop -1 的无限输入，
-  // 不给 -shortest/-t 的话 ffmpeg 会一直补帧，输出无限增长（实测 500MB+ 还停不下来）。
-  if (opts.bgmPath && !opts.audioPath && !opts.silenceSec) {
-    const bgmVol = opts.bgmVolume ?? 0.25;
-    const fadeOut = opts.trimSec
-      ? `,afade=t=out:st=${Math.max(0, opts.trimSec - 2.5).toFixed(2)}:d=2.5`
-      : "";
+  // 音频链：旁白（或等长静音）+ 可选 BGM，统一交给 buildAudioGraph 拼，
+  // 淡入淡出、ducking、响度归一化都在那里一次算好。视频恒为 0 路。
+  const hasVoice = Boolean(opts.audioPath ?? opts.silenceSec);
+  const hasBgm = Boolean(opts.bgmPath);
+  const audioGraph = buildAudioGraph({
+    voice: hasVoice,
+    bgm: hasBgm,
+    voiceVolume: opts.audioVolume,
+    bgmVolume: opts.bgmVolume,
+    fadeInSec: opts.audioFadeIn,
+    fadeOutSec: opts.audioFadeOut,
+    duckBgm: opts.bgmDuck,
+    loudnormLufs: opts.loudnorm,
+    durationSec: opts.audioDurationSec ?? opts.trimSec,
+  });
+  if (audioGraph) {
     args.push(
       "-map",
       "0:v:0",
       "-filter_complex",
-      `[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${bgmVol},` +
-        `afade=t=in:st=0:d=1.5${fadeOut}[aout]`,
+      audioGraph,
       "-map",
-      "[aout]",
+      `[${AUDIO_OUT_LABEL}]`,
       "-c:a",
       "aac",
       "-b:a",
@@ -461,6 +446,7 @@ function buildEncodeArgs(
       "48000",
       "-ac",
       "2",
+      // BGM 是 -stream_loop -1 的无限输入，没有 -shortest 会一直补帧，输出无限增长
       "-shortest",
     );
   }
@@ -616,7 +602,20 @@ export async function muxAudio(opts: {
   audioPath: string;
   outputPath: string;
   volume?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  durationSec?: number;
+  loudnormLufs?: number | false;
 }): Promise<void> {
+  const graph = buildAudioGraph({
+    voice: true,
+    voiceIndex: 1,
+    voiceVolume: opts.volume,
+    fadeInSec: opts.fadeInSec,
+    fadeOutSec: opts.fadeOutSec,
+    durationSec: opts.durationSec,
+    loudnormLufs: opts.loudnormLufs,
+  });
   const args = [
     "-y",
     "-hide_banner",
@@ -628,22 +627,12 @@ export async function muxAudio(opts: {
     opts.audioPath,
     "-map",
     "0:v:0",
-    "-map",
-    "1:a:0",
     "-c:v",
     "copy",
-    "-c:a",
-    "aac",
-    "-b:a",
-    "192k",
-    "-shortest",
-    "-movflags",
-    "+faststart",
   ];
-  if (opts.volume !== undefined && opts.volume !== 1) {
-    args.push("-af", `volume=${opts.volume}`);
-  }
-  args.push(opts.outputPath);
+  if (graph) args.push("-filter_complex", graph, "-map", `[${AUDIO_OUT_LABEL}]`);
+  else args.push("-map", "1:a:0");
+  args.push("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", "-movflags", "+faststart", opts.outputPath);
 
   const { code, stderr } = await run(resolveFfmpegPath(), args);
   if (code !== 0) throw new Error(`混音失败（exit ${code}）：${stderr.slice(-2000)}`);

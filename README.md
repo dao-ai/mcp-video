@@ -215,6 +215,41 @@ node dist/index.js poster --at 3 --format jpg --name cover
 
 实测：3.3s / 2.1s / 4.4s 三条音轨，单段成片 3.300s；三段 + fade 0.5s 成片 8.800s（理论值 8.800s），差值 0.000s。
 
+## 音频混音（淡入淡出 / ducking / 响度归一化）
+
+成片的音频不是「贴上去就完事」：开头要淡进来、结尾要淡出去、有旁白时 BGM 必须自己让位、整条音轨的响度要跟平台对齐。这些现在都是默认行为，一条参数不写也对：
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `audioFadeIn` | 0.3 | 开场淡入秒数，0 关闭 |
+| `audioFadeOut` | 0.5 | 结尾淡出秒数，0 关闭；起点按片长倒推 |
+| `bgmVolume` | 0.25 | BGM 线性增益（比人声低约 11 dB） |
+| `duckBgm` | true | 人声出现时用 `sidechaincompress` 自动压低 BGM，人声一停就松开 |
+| `loudnorm` | -14 | 响度归一化目标 LUFS（抖音/B站/YouTube 都是这个量级），`false` 关闭 |
+
+```jsonc
+{ "html": "…", "audioPath": "E:\\vo\\口播.m4a", "bgmPath": "E:\\bgm\\轻快.mp3" }
+// 关掉全部音频处理（做素材对比时用）
+{ "html": "…", "audioPath": "…", "loudnorm": false, "audioFadeIn": 0, "audioFadeOut": 0, "duckBgm": false }
+```
+
+实现上的几个约定：
+
+- 滤镜图由 `src/audio.ts` 的 `buildAudioGraph` 纯函数拼装，**边采边编**与**两段式编码**共用同一套输入索引：视频恒为 0 路，旁白 1 路，BGM 2 路（没有旁白时 BGM 占 1 路）。
+- BGM 是 `-stream_loop -1` 的无限输入，混完靠 `-shortest` 收尾，短 BGM 自动循环铺满全片。
+- `loudnorm` 是单遍动态模式，内部会升到 192 kHz，所以图里紧跟一次 `aresample=48000`，不会把采样率写坏。
+- **分镜模式逐段不做淡入淡出和归一化**（每段各淡一下，成片会一段一顿；逐段归一化会让音量段间跳变）。整片音轨模式（`segments` 都不带音轨、只在顶层给 `audioPath`）会先拼完再统一做，淡出起点直接量拼好的成片时长，转场吃掉的那点时间也算得准。
+- 命令行：`--audio-fade-in --audio-fade-out --no-duck --loudnorm -16 --no-loudnorm`。
+
+实测（内联 HTML 4 秒片，旁白 −30 dBFS 的 440 Hz 正弦 + 1.5 秒循环 BGM）：
+
+| 场景 | 开场 0.08s | 中段 | 结尾 0.1s | 整片积分响度 |
+| --- | --- | --- | --- | --- |
+| 默认（0.3 淡入 / 0.5 淡出 / duck / −14 LUFS） | −32.0 dB | −15.7 dB | −29.4 dB | **−14.0 LUFS** |
+| 全部关掉（对照） | −48.8 dB | −48.8 dB | −48.8 dB | −46.7 LUFS |
+
+分镜 2 段 + 整片音轨走 `muxAudio` 路径：成片 3.00 s，积分响度 −13.5 LUFS（含淡入淡出的能量损失），首段起点 −31.7 dB 确认淡入生效。ducking 单独对照（人声与 BGM 同时在场）：开 duck 总电平 −16.4 dB，关掉 −14.9 dB，BGM 确实被压下去约 3 dB 以上。
+
 ## 并发与取消
 
 - **默认同时只跑 1 个任务**：逐帧截图和编码都是整机 CPU，两个并行只会互相拖慢（README 开头的性能表就是这么测出来的）。后提交的任务进队列，回执里直接告诉你「前面还有 N 个任务」。
@@ -507,4 +542,5 @@ mcp-video/
 - 依赖本机 Chrome 与 ffmpeg；服务端必须能访问 Next.js（本地 stdio，不对外暴露端口）
 - 逐帧截图跑的是整机 CPU，边渲染边做重活会拖慢并影响每帧耗时
 - 页面里的 `position: fixed` 元素不会滚动，需要滚动动画时自己用 `transform` 模拟
-- 音频只做整轨混入，不做逐帧对齐
+- 音频按整轨处理（含淡入淡出、ducking、响度归一化），不做逐帧波形对齐
+
