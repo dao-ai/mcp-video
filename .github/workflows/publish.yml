@@ -77,12 +77,35 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: 核对 registry 与 provenance
+        # registry 写入后有 1–4 分钟缓存延迟，直接 404 不代表发布失败：轮询最多 5 分钟，
+        # 查版本端点（而不是 packument / npm view），拿到 dist.attestations 才算通过。
         if: ${{ inputs.dry_run != true }}
         run: |
           PKG=$(node -p "require('./package.json').version")
-          sleep 60
-          echo "--- dist-tags ---"
-          npm view @dao-ai/mcp-video dist-tags --registry https://registry.npmjs.org/
-          echo "--- 版本详情（看 dist.attestations）---"
-          npm view "@dao-ai/mcp-video@$PKG" --json --registry https://registry.npmjs.org/ \
-            | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const v=JSON.parse(s).dist;console.log(JSON.stringify({attestations:v.attestations,provenance:v.provenance},null,2))})"
+          node --input-type=module -e '
+            const pkg = process.argv[1];
+            const ver = `https://registry.npmjs.org/@dao-ai/mcp-video/${pkg}`;
+            const tags = "https://registry.npmjs.org/-/package/@dao-ai/mcp-video/dist-tags";
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            for (let i = 1; i <= 20; i++) {
+              const r = await fetch(ver, { headers: { "cache-control": "no-cache" } });
+              if (r.ok) {
+                const j = await r.json();
+                console.log(`第 ${i} 次拿到版本 ${j.version}`);
+                const att = j.dist?.attestations ?? null;
+                console.log("attestations:", JSON.stringify(att, null, 2));
+                const t = await (await fetch(tags)).json();
+                console.log("dist-tags:", JSON.stringify(t));
+                if (!att || !att.url || !att.provenance) {
+                  console.error("❌ 包里没有 provenance 证明");
+                  process.exit(1);
+                }
+                console.log(`✅ provenance 已生成，可 npm audit signatures 验证；固化在 ${att.url}`);
+                process.exit(0);
+              }
+              console.log(`第 ${i} 次 404（缓存延迟），等 15s 再查`);
+              await sleep(15000);
+            }
+            console.error("❌ 5 分钟内 registry 仍未出现该版本");
+            process.exit(1);
+          ' "$PKG"
