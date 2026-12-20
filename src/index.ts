@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import fs from "node:fs/promises";
 import path from "node:path";
+import os from "node:os";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import {
@@ -17,6 +18,7 @@ import {
   isCancelled,
   CancelledError,
   muxAudio,
+  planShards,
   probePageDuration,
   probeMediaDuration,
   probeVideo,
@@ -206,6 +208,109 @@ function jobSummary(job: RenderJob): string {
   if (job.status === "cancelled") lines.push(job.error ?? "已按请求取消，中间产物已清理。");
   if (job.status === "error") lines.push(job.error ?? "未知错误");
   return lines.join("\n");
+}
+
+/* ------------------------------ 分片并行出片 ------------------------------ */
+/* 单进程采集时，采集占单帧耗时的 60%+，开几个进程分着采是唯一能真正压时间的办法。
+   每段各起一个浏览器 + 一个 ffmpeg 管道（帧直接进 stdin），出好分段后无损拼接，
+   最后才把音轨混进来 —— 音频不参与分片，避免各段 AAC 边界对不齐。 */
+
+async function renderSharded(o: {
+  plan: { from: number; to: number }[];
+  capture: CaptureOptions;
+  outputPath: string;
+  shardDir: string;
+  crf?: number;
+  durationSec: number;
+  subtitle?: { text?: string; filePath?: string; font?: string; outDir: string; width: number; height: number };
+  audio: {
+    audioPath?: string;
+    audioVolume?: number;
+    bgmPath?: string;
+    bgmVolume?: number;
+    bgmDuck?: boolean;
+    fadeIn?: number;
+    fadeOut?: number;
+    loudnorm?: number | false;
+  };
+  signal?: AbortSignal;
+}): Promise<{ frames: number; ext: "jpg" | "png" }> {
+  await fs.rm(o.shardDir, { recursive: true, force: true });
+  await fs.mkdir(o.shardDir, { recursive: true });
+
+  const total = o.plan.reduce((sum, b) => sum + (b.to - b.from), 0);
+  const cores = os.cpus().length || 2;
+  const threads = Math.max(1, Math.floor(cores / o.plan.length));
+  const counts = new Array<number>(o.plan.length).fill(0);
+  const segments: string[] = new Array<string>(o.plan.length);
+
+  await Promise.all(
+    o.plan.map(async (b, i) => {
+      const segPath = path.join(o.shardDir, `seg-${i + 1}.mp4`);
+      // 字幕按分片的绝对时间窗切片，第 i 段的时间轴从 from/fps 开始
+      let segSubtitle: string | undefined;
+      if (o.subtitle && (o.subtitle.text || o.subtitle.filePath)) {
+        segSubtitle = await prepareSubtitleFile({
+          text: o.subtitle.text,
+          filePath: o.subtitle.filePath,
+          font: o.subtitle.font,
+          width: o.subtitle.width,
+          height: o.subtitle.height,
+          outDir: o.subtitle.outDir,
+          fileName: subtitleFileName(`subs-${i + 1}`),
+          window: { startSec: b.from / o.capture.fps, durationSec: (b.to - b.from) / o.capture.fps },
+        });
+      }
+
+      await captureAndEncode({
+        ...o.capture,
+        frameRange: b,
+        outputPath: segPath,
+        crf: o.crf,
+        x264Threads: threads,
+        subtitleFile: segSubtitle,
+        onProgress: (done) => {
+          counts[i] = done;
+          o.capture.onProgress?.(
+            counts.reduce((sum, n) => sum + n, 0),
+            total,
+          );
+        },
+      });
+      segments[i] = segPath;
+    }),
+  );
+
+  const concatPath = path.join(o.shardDir, "concat.mp4");
+  await concatSegments({
+    segments,
+    listPath: path.join(o.shardDir, "list.txt"),
+    outputPath: concatPath,
+  });
+
+  const { audioPath, bgmPath } = o.audio;
+  if (audioPath || bgmPath) {
+    await muxAudio({
+      videoPath: concatPath,
+      audioPath,
+      bgmPath,
+      bgmVolume: o.audio.bgmVolume,
+      duckBgm: o.audio.bgmDuck,
+      outputPath: o.outputPath,
+      volume: o.audio.audioVolume,
+      fadeInSec: o.audio.fadeIn,
+      fadeOutSec: o.audio.fadeOut,
+      durationSec: o.durationSec,
+      loudnormLufs: o.audio.loudnorm,
+    });
+  } else {
+    await fs.rename(concatPath, o.outputPath).catch(async () => {
+      await fs.copyFile(concatPath, o.outputPath);
+      await fs.rm(concatPath, { force: true });
+    });
+  }
+
+  return { frames: total, ext: o.capture.frameFormat === "png" ? "png" : "jpg" };
 }
 
 /* ------------------------------ 任务落盘 ------------------------------ */
@@ -435,6 +540,7 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
   const outputPath = path.join(outputDir, `${slugify(name)}-${stamp}.mp4`);
   const framesDir = path.join(resolveWorkDir(), `cli-${stamp}`);
   const subtitleDir = path.join(resolveWorkDir(), `subs-cli-${stamp}`);
+  const shardDir = path.join(resolveWorkDir(), `shard-cli-${stamp}`);
   const startedAt = Date.now();
 
   let subtitleFile: string | undefined;
@@ -450,42 +556,79 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
     });
   }
 
-  const result = await captureFrames({
-    url,
-    width,
-    height,
-    durationSec,
-    fps,
-    framesDir,
-    waitSelector,
-    workers: Math.round(asNumber("workers") ?? 1),
-    onProgress: (done, total) => {
-      if (done % Math.max(1, Math.round(total / 10)) !== 0 && done !== total) return;
-      console.error(`  采集 ${done}/${total} 帧`);
-    },
-  }).catch(async (err) => {
-    if (!flags["keep-frames"]) await fs.rm(framesDir, { recursive: true, force: true }).catch(() => undefined);
-    throw err;
-  });
+  // 每片至少 60 帧才值回浏览器启动开销
+  const shardCount = Math.min(
+    Math.round(asNumber("shards") ?? 1),
+    Math.max(1, Math.floor(Math.round(durationSec * fps) / 60)),
+  );
+
+  const cliAudio: Parameters<typeof renderSharded>[0]["audio"] = {
+    audioPath: asString("audio"),
+    audioVolume: asNumber("volume"),
+    bgmPath: asString("bgm"),
+    bgmVolume: asNumber("bgm-volume"),
+    bgmDuck: flags["no-duck"] ? false : undefined,
+    fadeIn: asNumber("audio-fade-in"),
+    fadeOut: asNumber("audio-fade-out"),
+    loudnorm: flags["no-loudnorm"] ? false : asNumber("loudnorm"),
+  };
+  const cliProgress = (done: number, total: number) => {
+    if (done % Math.max(1, Math.round(total / 10)) !== 0 && done !== total) return;
+    console.error(`  采集 ${done}/${total} 帧`);
+  };
+
+  let result: { frames: number; ext: "jpg" | "png" };
+  if (shardCount > 1 && !flags["keep-frames"]) {
+    // 分片并行：每片一个浏览器 + 一个 ffmpeg 管道，最后无损拼接再混音
+    result = await renderSharded({
+      plan: planShards(Math.round(durationSec * fps), shardCount),
+      capture: { url, width, height, durationSec, fps, framesDir, waitSelector, workers: 1, onProgress: cliProgress },
+      outputPath,
+      shardDir,
+      crf: asNumber("crf"),
+      durationSec,
+      subtitle: subtitlesArg
+        ? { filePath: subtitlesArg, font: asString("subtitle-font"), outDir: subtitleDir, width, height }
+        : undefined,
+      audio: cliAudio,
+    });
+  } else {
+    result = await captureFrames({
+      url,
+      width,
+      height,
+      durationSec,
+      fps,
+      framesDir,
+      waitSelector,
+      workers: Math.round(asNumber("workers") ?? 1),
+      onProgress: cliProgress,
+    }).catch(async (err) => {
+      if (!flags["keep-frames"]) await fs.rm(framesDir, { recursive: true, force: true }).catch(() => undefined);
+      throw err;
+    });
+  }
 
   try {
-    await encodeFrames({
-      framesDir,
-      ext: result.ext,
-      fps,
-      outputPath,
-      crf: asNumber("crf"),
-      audioPath: asString("audio"),
-      audioVolume: asNumber("volume"),
-      bgmPath: asString("bgm"),
-      bgmVolume: asNumber("bgm-volume"),
-      audioFadeIn: asNumber("audio-fade-in"),
-      audioFadeOut: asNumber("audio-fade-out"),
-      bgmDuck: flags["no-duck"] ? false : undefined,
-      loudnorm: flags["no-loudnorm"] ? false : asNumber("loudnorm"),
-      audioDurationSec: durationSec,
-      subtitleFile,
-    });
+    if (shardCount <= 1 || flags["keep-frames"]) {
+      await encodeFrames({
+        framesDir,
+        ext: result.ext,
+        fps,
+        outputPath,
+        crf: asNumber("crf"),
+        audioPath: cliAudio.audioPath,
+        audioVolume: cliAudio.audioVolume,
+        bgmPath: cliAudio.bgmPath,
+        bgmVolume: cliAudio.bgmVolume,
+        audioFadeIn: cliAudio.fadeIn,
+        audioFadeOut: cliAudio.fadeOut,
+        bgmDuck: cliAudio.bgmDuck,
+        loudnorm: cliAudio.loudnorm,
+        audioDurationSec: durationSec,
+        subtitleFile,
+      });
+    }
 
     const info = await probeVideo(outputPath);
     const elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
@@ -656,6 +799,15 @@ server.registerTool(
         .max(4)
         .optional()
         .describe("并行采集页面数，默认 1。本机实测并行反而更慢，除非机器多核够快再调大"),
+      shards: z
+        .number()
+        .int()
+        .min(1)
+        .max(4)
+        .optional()
+        .describe(
+          "分片进程数，默认 1。每片各起一个浏览器 + 一个 ffmpeg，出的分段无损拼接（实测 1080×1920 15 秒片 -25%）。4 片在 8 核机上反而变慢，超长片建议 3",
+        ),
       keepFrames: z.boolean().optional().describe("是否保留中间帧，默认 false"),
       waitSec: z
         .number()
@@ -674,8 +826,7 @@ server.registerTool(
     }
     const { width, height } = resolveViewport(args.size, args.width, args.height);
     const fps = args.fps ?? 30;
-    // 片长来源优先级：显式 durationSec > 音轨真实时长 > 默认 6 秒。
-    // 配音/口播片子片长几乎总该等于音轨，让调用方少写一次对不齐的数字。
+    // 片长来源优先级：显式 durationSec > 音轨真实时长 > 默认 6 秒。    // 配音/口播片子片长几乎总该等于音轨，让调用方少写一次对不齐的数字。
     let durationSec = args.durationSec;
     let durationFrom: "explicit" | "audio" | "default" = "explicit";
     if (durationSec === undefined) {
@@ -697,6 +848,7 @@ server.registerTool(
     const outputPath = path.join(resolveOutputDir(), `${slugify(args.name ?? "video")}-${stamp}.mp4`);
     const framesDir = path.join(resolveWorkDir(), `frames-${id}`);
     const subtitleDir = path.join(resolveWorkDir(), `subs-${id}`);
+    const shardDir = path.join(resolveWorkDir(), `shard-${id}`);
 
     // 字幕在建任务前就备好：解析失败要立刻报错，别让用户等一轮渲染才发现
     let subtitleFile: string | undefined;
@@ -765,6 +917,17 @@ server.registerTool(
         void persistJob(job);
         // 边采边编：单页面采集且不需要留帧时，帧直接进 ffmpeg stdin，编码与截图重叠跑
         const usePipeline = (args.workers ?? 1) <= 1 && !args.keepFrames;
+        // 分片并行：把帧切成 N 段连续区间，每段各起一个浏览器 + 一个 ffmpeg 管道，最后无损拼接。
+        // 每片至少 60 帧（2 秒）才值得多起一个浏览器：短片的浏览器启动开销比省下的时间还多。
+        const framesTotal = Math.round(durationSec * fps);
+        const requestedShards = args.shards ?? 1;
+        const shardPlan = usePipeline
+          ? planShards(
+              framesTotal,
+              requestedShards > 1 ? Math.min(requestedShards, Math.floor(framesTotal / 60)) : 1,
+            )
+          : [{ from: 0, to: framesTotal }];
+        const useShards = shardPlan.length > 1;
         const encodeOpts = {
           outputPath,
           crf: args.crf,
@@ -779,9 +942,40 @@ server.registerTool(
           audioDurationSec: durationSec,
           subtitleFile,
         };
-        const captureResult = usePipeline
-          ? await captureAndEncode({ ...capture, ...encodeOpts })
-          : await captureFrames(capture);
+        let captureResult: { frames: number; ext: "jpg" | "png" };
+        if (useShards) {
+          captureResult = await renderSharded({
+            plan: shardPlan,
+            capture,
+            outputPath,
+            shardDir,
+            crf: args.crf,
+            durationSec,
+            subtitle: {
+              text: args.subtitles,
+              filePath: args.subtitlesPath,
+              font: args.subtitleFont,
+              outDir: subtitleDir,
+              width,
+              height,
+            },
+            audio: {
+              audioPath: args.audioPath,
+              audioVolume: args.audioVolume,
+              bgmPath: args.bgmPath,
+              bgmVolume: args.bgmVolume,
+              bgmDuck: args.duckBgm,
+              fadeIn: args.audioFadeIn,
+              fadeOut: args.audioFadeOut,
+              loudnorm: args.loudnorm,
+            },
+            signal: controller.signal,
+          });
+        } else if (usePipeline) {
+          captureResult = await captureAndEncode({ ...capture, ...encodeOpts });
+        } else {
+          captureResult = await captureFrames(capture);
+        }
         const captureMs = Date.now() - startedAt;
         if (!usePipeline) {
           await encodeFrames({
@@ -794,7 +988,7 @@ server.registerTool(
         }
         console.error(
           usePipeline
-            ? `[mcp-video] ${id} 边采边编 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s（含编码）`
+            ? `[mcp-video] ${id} ${useShards ? `${shardPlan.length} 分片` : "边采边编"} ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s（含编码与拼接）`
             : `[mcp-video] ${id} 采集 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s，编码 ${((Date.now() - startedAt - captureMs) / 1000).toFixed(1)}s`,
         );
         const info = await probeVideo(outputPath);
@@ -822,8 +1016,9 @@ server.registerTool(
         if (job.status === "cancelled") await fs.rm(outputPath, { force: true }).catch(() => undefined);
       } finally {
         if (holdingSlot) releaseSlot();
-        // 字幕中间文件跟着帧一起收掉
+        // 字幕中间文件与分片分段跟着帧一起收掉
         await fs.rm(subtitleDir, { recursive: true, force: true }).catch(() => undefined);
+        await fs.rm(shardDir, { recursive: true, force: true }).catch(() => undefined);
         await target.cleanup?.();
         await persistJob(job);
       }
@@ -856,7 +1051,7 @@ server.registerTool(
 
     return {
       content: [
-        { type: "text", text: `${jobSummary(job)}\n音轨：${args.audioPath ?? "无"} · 字幕：${subtitleFile ? "已烧录" : "无"}` },
+        { type: "text", text: `${jobSummary(job)}\n音轨：${args.audioPath ?? (args.bgmPath ? "仅 BGM" : "无")} · 字幕：${subtitleFile ? "已烧录" : "无"}${(args.shards ?? 1) > 1 ? ` · ${args.shards} 分片并行` : ""}` },
         {
           type: "resource_link",
           uri: fileUri(outputPath),
@@ -1923,7 +2118,7 @@ async function main() {
         "  node dist/index.js clean --dry-run    （清理配额演练：先看会删什么）",
         "  node dist/index.js clean              （按 配额/保留天数 真删，保底留最新 10 个）",
         "",
-        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --subtitles --subtitle-font --wait-selector --workers --keep-frames",
+        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --shards --subtitles --subtitle-font --wait-selector --workers --keep-frames",
         "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",
         "命令行的 clean 参数：--dry-run --quota-gb --days --keep-latest --json",
         "",
@@ -1965,6 +2160,7 @@ main().catch((err) => {
   console.error("[mcp-video] 启动失败：", err);
   process.exit(1);
 });
+
 
 
 

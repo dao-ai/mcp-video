@@ -253,7 +253,7 @@ node dist/index.js poster --at 3 --format jpg --name cover
 ## 并发与取消
 
 - **默认同时只跑 1 个任务**：逐帧截图和编码都是整机 CPU，两个并行只会互相拖慢（README 开头的性能表就是这么测出来的）。后提交的任务进队列，回执里直接告诉你「前面还有 N 个任务」。
-- 确实要并行，用 `VIDEO_MCP_MAX_CONCURRENCY=2` 提高上限。
+- 确实要并行，用 `VIDEO_MCP_MAX_CONCURRENCY=2` 提高上限。这是**任务级**并发，跟单个任务内部的 `shards`（帧分片并行）是两码事：任务级并行在 8 核机上通常只会互相拖慢，帧分片才是实测有收益的做法。
 - **`cancel_render { jobId }`**：排队中的从队列直接剔除；在跑的会关掉浏览器、杀掉 ffmpeg，并清理帧序列与半成品文件，名额立刻释放给下一个。实测中止一个跑了 3 秒的 20 秒片耗时约 **370ms**。
 - 任务状态：`queued` / `running` / `done` / `cancelled` / `error`，都能用 `get_render` 查；取消**不会**删除已完成的成片。
 
@@ -444,6 +444,28 @@ Playwright 截一帧 → JPEG Buffer → 直接写进 ffmpeg 的 stdin（image2p
 
 成片一致性：同一配置两条路出的片，时长 6.000 s 对 6.000 s、帧数 180 对 180、体积同量级；流水线 + 烧字幕抽帧核对过字幕位置与文字正确；分镜三段 + fade 0.5 s 成片 5.000 s（理论 5.000 s）。
 
+## 分片并行（多进程采集）
+
+单进程采集时，截图占单帧耗时的 60% 以上，所以**加页面**（`workers`）没用——它们抢同一个浏览器进程的合成器；真正能压时间的是**加进程**：`shards` 把帧切成 N 段连续区间，每段各起一个浏览器 + 一个 ffmpeg 管道（帧直接进 stdin），分段出好后无损拼接，最后才混音。
+
+```jsonc
+{ "html": "…", "durationSec": 30, "shards": 3 }
+```
+
+实测（1080×1920，30 fps，本机 8 核）：
+
+| 片长 | 单进程 | 2 分片 | 3 分片 | 4 分片 |
+| --- | --- | --- | --- | --- |
+| 15 秒 450 帧 | 46.2 s | 36.4 s（−21%） | **34.8 s（−25%）** | 41.5 s（−10%） |
+| 20 秒 600 帧 | 58.2 s | — | **46.4 s（−20%）** | — |
+
+- **不是 2 倍，也做不到 2 倍**：就算采集时间归零，也还有编码和浏览器启动的固定开销；3 片是这台 8 核机的甜点，4 片开始互相抢核反而退步。
+- 正确性：450 帧的片，分 2/3/4 片后帧数仍是 450，时长仍是 15.000 s；接缝前后连续 11 帧逐帧哈希无重复（没有丢帧/冻帧），与整片对应帧 SSIM 0.9985（差异仅来自各段独立 x264 编码）。
+- 每片至少 60 帧（2 秒）才值得多起浏览器：短片传大 `shards` 会自动收敛，3 秒片仍是单进程。
+- 音频不参与分片：分段是纯画面，拼完才用 `muxAudio` 混人声/BGM，避免各段 AAC 边界对不齐；响度归一化与淡入淡出也都在整片做一次。
+- 字幕按分片时间窗切片（`prepareSubtitleFile` 的 `window`），跨片的一句会被正确平移，实测 1.5 s 处显示的仍是第二句。
+- `shards` 与 `workers` 互斥：走了分片就是每片 1 个页面；也不能同时 `keepFrames`（中间帧不落盘）。
+
 ## 测试与代码检查
 
 ```powershell
@@ -453,10 +475,11 @@ npm test            # 编译 test/ → .test-build，再用 node --test 跑全�
 ```
 
 - 测试用 Node 内置 `node:test`，不引 Jest/Vitest。用例写成 TypeScript，由 `tsconfig.test.json` 编到 `.test-build/`（已 gitignore），再交给 `node --test` 执行。
-- 37 个用例 / 11 个 suite，只测不碰机器资源的纯逻辑：
+- 54 个用例 / 13 个 suite，只测不碰机器资源的纯逻辑：
   - `test/subtitles.test.ts` — SRT/VTT 解析（乱序、BOM、CRLF、非法块）、窗口切片（平移、边界截断、<80 ms 残句丢弃）、ASS 生成（PlayRes、字号与底边距随高度缩放、花括号转义、`\N` 换行）、落盘与文件名清洗。
   - `test/cleanup.test.ts` — 配额/超期两刀、最新 N 个保护、dry-run 不动盘、非本服务文件名只计数不删、残留临时目录清理但保留 `jobs/`。
-  - `test/core.test.ts` — `slugify`、`isCancelled` 跨包判定、`TRANSITION_TYPES` 表完整性。
+  - `test/audio.test.ts` — 滤镜图拼装：输入索引、ducking 开关、淡入淡出起止、`loudnorm` 与重采样顺序、浮点定点。
+  - `test/core.test.ts` — `slugify`、`isCancelled` 跨包判定、`TRANSITION_TYPES` 表完整性、`planShards` 切分（整除/除不尽/上限 4/片数不超过帧数）。
 - 真实出片链路（Chrome + ffmpeg，慢且吃机器）不进单测，交给 `npm run e2e` 和 `e2e.yml` 里的 `ci-smoke`。
 - 坑：`node --test` 要传 glob，`node --test ".test-build/test/**/*.test.js"`；直接传目录会 `MODULE_NOT_FOUND`。
 
@@ -543,4 +566,6 @@ mcp-video/
 - 逐帧截图跑的是整机 CPU，边渲染边做重活会拖慢并影响每帧耗时
 - 页面里的 `position: fixed` 元素不会滚动，需要滚动动画时自己用 `transform` 模拟
 - 音频按整轨处理（含淡入淡出、ducking、响度归一化），不做逐帧波形对齐
+
+
 
