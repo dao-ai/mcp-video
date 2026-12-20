@@ -59,6 +59,7 @@ npx @dao-ai/mcp-video still  --page /render/demo --at 1.5 --name cover
 | `render_still` | 截某一时刻的单帧 PNG，用来跟用户确认构图 |
 | `render_video` | 渲染成片。长视频先返回 `jobId`，避免客户端超时 |
 | `render_storyboard` | 分镜批量：多段渲染 + 自动拼接成一条长片 |
+| `extract_frames` | 从成片里按时间点抽帧出 PNG/JPG，做封面或核对画面 |
 | `get_render` | 按 `jobId` 查进度 / 取成片 |
 | `list_renders` | 列出输出目录里的成片与静帧 |
 
@@ -97,6 +98,7 @@ npx @dao-ai/mcp-video still  --page /render/demo --at 1.5 --name cover
 - 各段统一重编码为 **48 kHz / 立体声 AAC**，避免采样率不一致导致拼接时长漂移（踩过：44.1k 与 48k 混拼，4 秒片变 4.38 秒）
 - 拼接优先 `-c copy` 无损，失败自动回退重编码
 - 各段视频参数必须一致（同分辨率、同帧率、同编码），工具内部已统一
+- 顶层给一份**整片字幕**时，按各段时长自动切片后分别烧录（时间轴按全片计，不用自己算）
 
 `render_video` 主要参数：
 
@@ -104,10 +106,41 @@ npx @dao-ai/mcp-video still  --page /render/demo --at 1.5 --name cover
 - `size`：`vertical`(1080×1920) / `square`(1080×1080) / `landscape`(1920×1080) / `portrait`(1080×1350)，也可用 `width`+`height` 自定义
 - `durationSec`（默认 6）、`fps`（默认 30）、`startOffsetSec`（从动画第几秒开拍）
 - `audioPath` + `audioVolume`：混入音轨
+- `subtitles` / `subtitlesPath`：字幕（SRT/WebVTT 文本或文件），直接烧进画面；`.ass` 原样使用
+- `subtitleFont`：字幕字体名，默认按系统挑中文字体
 - `crf`（默认 18，越小越清晰）、`workers`（默认 1，本机实测并行反而慢）
 - `waitSelector` / `hideSelectors`：等元素就绪 / 隐藏元素
 - `waitSec`（默认 40）：同步等待上限，超时先返回 `jobId`
 - `keepFrames`：保留中间帧便于排查
+
+### 字幕
+
+```jsonc
+{
+  "html": "<div>…</div>",
+  "durationSec": 8,
+  "subtitles": "1\n00:00:00,500 --> 00:00:02,800\n第一句\n\n2\n00:00:03,000 --> 00:00:06,500\n第二句"
+}
+```
+
+- 支持 **SRT / WebVTT**；已经是 `.ass` 的话原样烧录，保留你自己的样式
+- 默认样式按视频高度算：白字黑边、底部居中、距底 14%（避开抖音底部文案区），竖版片不用手调
+- 内部做法是先把 SRT 转成带 `PlayRes` 的 ASS 再交给 ffmpeg 的 `subtitles` 滤镜，不存在"字号太小/贴边"的老问题
+- 需要 libass：`ffmpeg -filters | findstr subtitles` 能查到 `subtitles` 就可用
+
+## 抽帧做封面
+
+不出片也能从已有成片里抠画面，纯 ffmpeg、秒级：
+
+```
+extract_frames { "videoPath": "E:\\ai\\mcp-video\\renders\\demo.mp4", "atSec": [0.5, 3], "format": "jpg" }
+```
+
+`videoPath` 省略时按 `jobId` 找，再省略就取输出目录里最新的 mp4。命令行等价写法：
+
+```powershell
+node dist/index.js poster --at 3 --format jpg --name cover
+```
 
 ## 场景页面的写法
 
@@ -186,7 +219,7 @@ node dist/index.js render --page /render/demo --duration 8 --fps 30 --size verti
 node dist/index.js still  --page /render/demo --at 1.5 --name cover     # 出静帧
 ```
 
-`--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --wait-selector --workers --keep-frames`。`--bgm` 传一条音乐文件即可循环铺满全片，和 `--audio` 混成一条音轨（默认增益 0.25，约比人声低 12dB）。
+`--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --keep-frames`。`--bgm` 传一条音乐文件即可循环铺满全片，和 `--audio` 混成一条音轨（默认增益 0.25，约比人声低 12dB）。
 
 ## 客户端配置
 

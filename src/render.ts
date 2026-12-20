@@ -53,6 +53,12 @@ export interface EncodeOptions {
   silenceSec?: number;
   /** 强制截到精确时长，避免 AAC 帧填充导致分段时长累积漂移 */
   trimSec?: number;
+  /**
+   * 要烧进画面的 ASS 字幕文件（绝对路径）。
+   * 调用方需保证文件名是纯 ASCII 且不含空格/逗号：这里以文件所在目录为 cwd
+   * 调用 ffmpeg，只把文件名写进 filtergraph，绕开 Windows 盘符冒号的转义问题。
+   */
+  subtitleFile?: string;
 }
 
 /** 注入到页面里的"时钟控制"：把所有动画/视频定位到任意时刻，实现逐帧可复现 */
@@ -262,9 +268,13 @@ export async function probePageDuration(
   }
 }
 
-function run(cmd: string, args: string[]): Promise<{ code: number; stderr: string }> {
+function run(
+  cmd: string,
+  args: string[],
+  opts: { cwd?: string } = {},
+): Promise<{ code: number; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { windowsHide: true });
+    const child = spawn(cmd, args, { windowsHide: true, cwd: opts.cwd });
     let stderr = "";
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
@@ -316,12 +326,17 @@ export async function encodeFrames(opts: EncodeOptions): Promise<void> {
     "-pix_fmt",
     "yuv420p",
     "-vf",
-    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-    "-r",
-    String(opts.fps),
-    "-movflags",
-    "+faststart",
   );
+
+  // 画面滤镜链：先把宽高补成偶数（libx264 要求），再烧字幕
+  const filters = ["scale=trunc(iw/2)*2:trunc(ih/2)*2"];
+  let ffmpegCwd: string | undefined;
+  if (opts.subtitleFile) {
+    ffmpegCwd = path.dirname(opts.subtitleFile);
+    filters.push(`subtitles=${path.basename(opts.subtitleFile)}`);
+  }
+  args.push(filters.join(","));
+  args.push("-r", String(opts.fps), "-movflags", "+faststart");
 
   if (opts.audioPath || opts.silenceSec) {
     if (opts.bgmPath) {
@@ -390,9 +405,12 @@ export async function encodeFrames(opts: EncodeOptions): Promise<void> {
 
   args.push(opts.outputPath);
 
-  const { code, stderr } = await run(resolveFfmpegPath(), args);
+  const { code, stderr } = await run(resolveFfmpegPath(), args, { cwd: ffmpegCwd });
   if (code !== 0) {
-    throw new Error(`ffmpeg 编码失败（exit ${code}）：${stderr.slice(-2000)}`);
+    const hint = opts.subtitleFile
+      ? "\n提示：烧字幕依赖 ffmpeg 的 libass 支持，可用 `ffmpeg -filters | findstr subtitles` 确认。"
+      : "";
+    throw new Error(`ffmpeg 编码失败（exit ${code}）：${stderr.slice(-2000)}${hint}`);
   }
 }
 
@@ -472,6 +490,38 @@ export async function concatSegments(opts: {
   if (reencode.code !== 0) {
     throw new Error(
       `分段拼接失败：copy 报错 ${copy.stderr.slice(-800)}；重编码报错 ${reencode.stderr.slice(-800)}`,
+    );
+  }
+}
+
+/** 从成片里抽一帧（封面 / 关键帧），不经过浏览器，纯 ffmpeg */
+export async function extractFrame(opts: {
+  videoPath: string;
+  atSec: number;
+  outPath: string;
+  format?: "png" | "jpg";
+}): Promise<void> {
+  const format = opts.format ?? "png";
+  await fs.mkdir(path.dirname(opts.outPath), { recursive: true });
+  const args = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-ss",
+    String(Math.max(0, opts.atSec)),
+    "-i",
+    opts.videoPath,
+    "-frames:v",
+    "1",
+    ...(format === "jpg" ? ["-q:v", "2"] : []),
+    opts.outPath,
+  ];
+  const { code, stderr } = await run(resolveFfmpegPath(), args);
+  if (code !== 0) {
+    throw new Error(
+      `抽帧失败（exit ${code}）：${stderr.slice(-800)}\n` +
+        `常见原因：视频路径不对、atSec 超过片长、输出目录不可写。`,
     );
   }
 }

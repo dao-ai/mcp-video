@@ -11,11 +11,13 @@ import {
   captureStill,
   concatSegments,
   encodeFrames,
+  extractFrame,
   muxAudio,
   probePageDuration,
   probeVideo,
   type CaptureOptions,
 } from "./render.js";
+import { prepareSubtitleFile, subtitleFileName } from "./subtitles.js";
 import { resolveBaseUrl, resolveOutputDir, resolveWorkDir, slugify } from "./env.js";
 
 // 版本号只留一份：从 package.json 读，避免常量与发包版本不同步。
@@ -271,7 +273,7 @@ function parseCliArgs(argv: string[]): CliArgs {
   return out;
 }
 
-async function runCli(command: "render" | "still", argv: string[]): Promise<number> {
+async function runCli(command: "render" | "still" | "poster", argv: string[]): Promise<number> {
   const flags = parseCliArgs(argv);
   const asString = (k: string) => (typeof flags[k] === "string" ? (flags[k] as string) : undefined);
   const asNumber = (k: string) => {
@@ -280,6 +282,26 @@ async function runCli(command: "render" | "still", argv: string[]): Promise<numb
     const n = Number(v);
     return Number.isFinite(n) ? n : undefined;
   };
+
+  // poster 不需要 --page：从已有成片里抽帧
+  if (command === "poster") {
+    const video = asString("video") ?? (await latestVideo());
+    if (!video) {
+      console.error(`❌ 找不到视频：用 --video 指定成片路径（输出目录 ${resolveOutputDir()} 里也没有 mp4）`);
+      return 2;
+    }
+    const format = (asString("format") === "jpg" ? "jpg" : "png") as "png" | "jpg";
+    const at = asNumber("at") ?? 1;
+    const outDir = asString("out-dir");
+    const outputDir = outDir ? path.resolve(outDir) : resolveOutputDir();
+    const outPath = path.join(
+      outputDir,
+      `${slugify(asString("name") ?? "cover")}-${String(at).replace(/\./g, "p")}s-${Date.now()}.${format}`,
+    );
+    await extractFrame({ videoPath: video, atSec: at, outPath, format });
+    console.log(JSON.stringify({ ok: true, output: outPath, video, atSec: at, format }, null, 2));
+    return 0;
+  }
 
   const page = asString("page") ?? asString("url");
   if (!page) {
@@ -335,7 +357,21 @@ async function runCli(command: "render" | "still", argv: string[]): Promise<numb
   const stamp = Date.now();
   const outputPath = path.join(outputDir, `${slugify(name)}-${stamp}.mp4`);
   const framesDir = path.join(resolveWorkDir(), `cli-${stamp}`);
+  const subtitleDir = path.join(resolveWorkDir(), `subs-cli-${stamp}`);
   const startedAt = Date.now();
+
+  let subtitleFile: string | undefined;
+  const subtitlesArg = asString("subtitles");
+  if (subtitlesArg) {
+    subtitleFile = await prepareSubtitleFile({
+      filePath: subtitlesArg,
+      font: asString("subtitle-font"),
+      width,
+      height,
+      outDir: subtitleDir,
+      fileName: subtitleFileName("subs"),
+    });
+  }
 
   const result = await captureFrames({
     url,
@@ -366,6 +402,7 @@ async function runCli(command: "render" | "still", argv: string[]): Promise<numb
       audioVolume: asNumber("volume"),
       bgmPath: asString("bgm"),
       bgmVolume: asNumber("bgm-volume"),
+      subtitleFile,
     });
 
     const info = await probeVideo(outputPath);
@@ -391,10 +428,11 @@ async function runCli(command: "render" | "still", argv: string[]): Promise<numb
     );
     return 0;
   } finally {
-    // 编码失败也要清掉帧序列，否则一次失败就留下几百 MB
+    // 编码失败也要清掉帧序列与字幕中间文件，否则一次失败就留下几百 MB
     if (!flags["keep-frames"]) {
       await fs.rm(framesDir, { recursive: true, force: true }).catch(() => undefined);
     }
+    await fs.rm(subtitleDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
@@ -497,6 +535,20 @@ server.registerTool(
         .optional()
         .describe("背景音乐绝对路径，会自动循环铺满全片并与音轨混成单轨"),
       bgmVolume: z.number().min(0).max(2).optional().describe("背景音乐音量倍数，默认 0.25（比人声低约 11dB）"),
+      subtitles: z
+        .string()
+        .optional()
+        .describe(
+          "字幕文本，SRT 或 WebVTT，直接烧进画面（不需要另装字幕软件）。例：\"1\\n00:00:01,000 --> 00:00:03,000\\n第一句字幕\"",
+        ),
+      subtitlesPath: z
+        .string()
+        .optional()
+        .describe("字幕文件绝对路径（.srt / .vtt / .ass）。.ass 原样使用，其余按默认中文字体样式烧录"),
+      subtitleFont: z
+        .string()
+        .optional()
+        .describe("字幕字体名，默认按系统挑（Windows 微软雅黑 / macOS 苹方 / Linux Noto Sans CJK）"),
       crf: z.number().int().min(8).max(30).optional().describe("画质参数，越小越清晰越大，默认 18"),
       workers: z
         .number()
@@ -528,6 +580,25 @@ server.registerTool(
     const id = `r${stamp.toString(36)}`;
     const outputPath = path.join(resolveOutputDir(), `${slugify(args.name ?? "video")}-${stamp}.mp4`);
     const framesDir = path.join(resolveWorkDir(), `frames-${id}`);
+    const subtitleDir = path.join(resolveWorkDir(), `subs-${id}`);
+
+    // 字幕在建任务前就备好：解析失败要立刻报错，别让用户等一轮渲染才发现
+    let subtitleFile: string | undefined;
+    if (args.subtitles || args.subtitlesPath) {
+      try {
+        subtitleFile = await prepareSubtitleFile({
+          text: args.subtitles,
+          filePath: args.subtitlesPath,
+          font: args.subtitleFont,
+          width,
+          height,
+          outDir: subtitleDir,
+          fileName: subtitleFileName("subs"),
+        });
+      } catch (err) {
+        return toolError(`❌ 字幕准备失败：${errorMessage(err)}`);
+      }
+    }
 
     const capture: CaptureOptions = {
       url: target.url,
@@ -580,6 +651,7 @@ server.registerTool(
           audioVolume: args.audioVolume,
           bgmPath: args.bgmPath,
           bgmVolume: args.bgmVolume,
+          subtitleFile,
         });
         console.error(
           `[mcp-video] ${id} 采集 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s，编码 ${((Date.now() - startedAt - captureMs) / 1000).toFixed(1)}s`,
@@ -601,6 +673,8 @@ server.registerTool(
           console.error(`[mcp-video] 渲染失败，中间帧保留在 ${framesDir}`);
         }
       } finally {
+        // 字幕中间文件跟着帧一起收掉
+        await fs.rm(subtitleDir, { recursive: true, force: true }).catch(() => undefined);
         await target.cleanup?.();
         await persistJob(job);
       }
@@ -631,7 +705,7 @@ server.registerTool(
 
     return {
       content: [
-        { type: "text", text: `${jobSummary(job)}\n音轨：${args.audioPath ?? "无"}` },
+        { type: "text", text: `${jobSummary(job)}\n音轨：${args.audioPath ?? "无"} · 字幕：${subtitleFile ? "已烧录" : "无"}` },
         {
           type: "resource_link",
           uri: fileUri(outputPath),
@@ -688,6 +762,12 @@ server.registerTool(
         .optional()
         .describe("整片音轨绝对路径（各段都没配音轨时才生效）"),
       audioVolume: z.number().min(0).max(4).optional(),
+      subtitles: z
+        .string()
+        .optional()
+        .describe("整片字幕文本（SRT/WebVTT），时间轴按全片计，会按各段时长自动切片后分别烧录"),
+      subtitlesPath: z.string().optional().describe("整片字幕文件绝对路径（.srt/.vtt/.ass）"),
+      subtitleFont: z.string().optional().describe("字幕字体名，默认按系统挑中文字体"),
       workers: z.number().int().min(1).max(4).optional().describe("每段并行采集页面数，默认 1"),
       keepFrames: z.boolean().optional().describe("保留中间帧，默认 false"),
       waitSec: z.number().min(1).max(240).optional().describe("同步等待上限（秒），默认 40"),
@@ -751,6 +831,21 @@ server.registerTool(
           const segFramesDir = path.join(workRoot, `seg-${i + 1}`);
           const segOutput = path.join(workRoot, `seg-${i + 1}.mp4`);
 
+          // 整片字幕按段切片：窗口就是该段在全片里的时间区间
+          let segSubtitle: string | undefined;
+          if (args.subtitles || args.subtitlesPath) {
+            segSubtitle = await prepareSubtitleFile({
+              text: args.subtitles,
+              filePath: args.subtitlesPath,
+              font: args.subtitleFont,
+              width,
+              height,
+              outDir: path.join(workRoot, "subs"),
+              fileName: subtitleFileName(`seg-${i + 1}`),
+              window: { startSec: cumulative, durationSec: seg.durationSec },
+            });
+          }
+
           try {
             const captureResult = await captureFrames({
               url: target.url,
@@ -797,6 +892,7 @@ server.registerTool(
               audioVolume: args.audioVolume,
               silenceSec: hasSegmentAudio && !seg.audioPath ? seg.durationSec : undefined,
               trimSec: seg.durationSec,
+              subtitleFile: segSubtitle,
             });
 
             segmentFiles.push(segOutput);
@@ -1095,6 +1191,118 @@ server.registerTool(
   },
 );
 
+/** 输出目录里最新的一个 mp4，给没传路径的抽帧调用兜底 */
+async function latestVideo(): Promise<string | undefined> {
+  try {
+    const dir = resolveOutputDir();
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    const files = await Promise.all(
+      entries
+        .filter((e) => e.isFile() && /\.mp4$/i.test(e.name))
+        .map(async (e) => {
+          const full = path.join(dir, e.name);
+          const stat = await fs.stat(full);
+          return { full, mtime: stat.mtimeMs };
+        }),
+    );
+    files.sort((a, b) => b.mtime - a.mtime);
+    return files[0]?.full;
+  } catch {
+    return undefined;
+  }
+}
+
+server.registerTool(
+  "extract_frames",
+  {
+    title: "从成片抽帧（封面 / 关键帧）",
+    description:
+      "从已经渲染好的 MP4 里按时间点抽帧出 PNG/JPG，用来做封面、截关键画面或核对成片。纯 ffmpeg，不起 Chrome、不依赖站点，秒级返回。不传 videoPath 时默认取输出目录里最新的成片。",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      videoPath: z
+        .string()
+        .optional()
+        .describe("成片绝对路径。省略时按 jobId 找，再省略就取输出目录里最新的 mp4"),
+      jobId: z.string().optional().describe("render_video / render_storyboard 返回的任务 id"),
+      atSec: z
+        .array(z.number().min(0).max(36000))
+        .max(10)
+        .optional()
+        .describe("抽帧时刻（秒），可传多个，默认 [1]（避开片头淡入）"),
+      name: z.string().optional().describe("输出文件名前缀，默认 cover"),
+      format: z.enum(["png", "jpg"]).optional().describe("图片格式，默认 png；做封面上传用 jpg 体积更小"),
+    },
+  },
+  async (args) => {
+    let video = args.videoPath;
+    if (!video && args.jobId) {
+      if (!/^[A-Za-z0-9_-]+$/.test(args.jobId)) return toolError(`❌ 任务 id 不合法：${args.jobId}`);
+      const job = jobs.get(args.jobId) ?? (await loadJobFromDisk(args.jobId));
+      if (!job) {
+        return toolError(`❌ 找不到任务 ${args.jobId}。可以直接传 videoPath，或用 list_renders 看看成片在哪。`);
+      }
+      if (job.status !== "done") {
+        return toolError(`❌ 任务 ${args.jobId} 当前状态是 ${job.status}，还没有成片可抽帧。`);
+      }
+      video = job.outputPath;
+    }
+    if (!video) video = await latestVideo();
+    if (!video) {
+      return toolError(
+        `❌ 还没法确定要抽哪条视频：输出目录 ${resolveOutputDir()} 里没有 mp4。\n` +
+          `先 render_video 出一片，或直接传 videoPath。`,
+      );
+    }
+    try {
+      await fs.access(video);
+    } catch {
+      return toolError(`❌ 视频文件不存在：${video}`);
+    }
+
+    const ats = args.atSec?.length ? args.atSec : [1];
+    const format = args.format ?? "png";
+    const ext = format === "jpg" ? "jpg" : "png";
+    const stamp = Date.now();
+    const base = slugify(args.name ?? "cover");
+    const saved: { path: string; at: number }[] = [];
+
+    try {
+      for (const at of ats) {
+        const tag = String(at).replace(/\./g, "p");
+        const outPath = path.join(resolveOutputDir(), `${base}-${tag}s-${stamp}.${ext}`);
+        await extractFrame({ videoPath: video, atSec: at, outPath, format });
+        saved.push({ path: outPath, at });
+      }
+    } catch (err) {
+      return toolError(`❌ 抽帧失败：${errorMessage(err)}`);
+    }
+
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            `🖼 抽帧完成（${path.basename(video)}）\n` +
+            saved.map((s) => `${s.at}s → ${s.path}`).join("\n"),
+        },
+        ...saved.map((s) => ({
+          type: "resource_link" as const,
+          uri: fileUri(s.path),
+          name: path.basename(s.path),
+          mimeType: format === "jpg" ? "image/jpeg" : "image/png",
+          description: `来自 ${path.basename(video)} 第 ${s.at}s`,
+        })),
+      ],
+    };
+  },
+);
+
 /** 让智能体知道出片约定，不用每次翻文档 */
 server.registerResource(
   "render-guide",
@@ -1238,7 +1446,7 @@ server.registerPrompt(
 
 async function main() {
   const sub = process.argv[2];
-  if (sub === "render" || sub === "still") {
+  if (sub === "render" || sub === "still" || sub === "poster") {
     process.exitCode = await runCli(sub, process.argv.slice(3));
     return;
   }
@@ -1255,8 +1463,10 @@ async function main() {
         "  node dist/index.js                （stdio 传输，供 Claude Code / Cursor 调用）",
         "  node dist/index.js render --page /render/demo --duration auto --name demo",
         "  node dist/index.js still  --page /render/demo --at 2 --name cover",
+        "  node dist/index.js poster --video renders/demo.mp4 --at 3 --format jpg --name cover",
         "",
-        "命令行的 render 参数：--page --duration(秒或 auto) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --wait-selector --workers --keep-frames",
+        "命令行的 render 参数：--page --duration(秒或 auto) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --keep-frames",
+        "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",
         "",
         "环境变量：",
         "  VIDEO_MCP_BASE_URL    Next.js 服务地址，默认 http://localhost:3000",
