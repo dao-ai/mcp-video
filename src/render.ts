@@ -699,6 +699,25 @@ export async function extractFrame(opts: {
   }
 }
 
+/**
+ * 读音频（或视频）的真实时长，用于「按音频时长定片长」。
+ * 只读容器头的 Duration 行，不依赖 ffprobe，也不做整段解码，几十毫秒返回。
+ */
+export async function probeMediaDuration(filePath: string): Promise<number> {
+  const stat = await fs.stat(filePath).catch(() => undefined);
+  if (!stat) throw new Error(`音轨文件不存在：${filePath}`);
+  if (stat.size === 0) throw new Error(`音轨文件是空文件：${filePath}`);
+  const { stderr } = await run(resolveFfmpegPath(), ["-hide_banner", "-i", filePath]);
+  const match = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(stderr);
+  if (!match) throw new Error(`读不出音轨时长（文件损坏或不支持的格式）：${filePath}`);
+  const seconds =
+    Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    throw new Error(`音轨时长异常（${seconds}s）：${filePath}`);
+  }
+  return Math.round(seconds * 1000) / 1000;
+}
+
 /** 读取生成的视频基本信息，便于回执给调用方 */
 export async function probeVideo(filePath: string): Promise<{
   sizeBytes: number;

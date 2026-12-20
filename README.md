@@ -164,6 +164,33 @@ extract_frames { "videoPath": "E:\\ai\\mcp-video\\renders\\demo.mp4", "atSec": [
 node dist/index.js poster --at 3 --format jpg --name cover
 ```
 
+## 音画自动对齐（片长=音轨真实时长）
+
+配音片最常见的事故是「声音 6.3 秒，画面写了 6 秒」，成片末尾被 `-shortest` 截掉半句，或者画面多停 2 秒。现在只要**别传 `durationSec`**，片长自动取音轨真实时长：
+
+```jsonc
+// 单段：3.3 秒的配音 → 成片 3.300 秒，音轨一帧不剪
+{ "html": "…", "audioPath": "E:\\vo\\开场.m4a" }
+
+// 分镜：每段只给自己那一段配音，长度各自对齐，累计与字幕切片自动跟着走
+{
+  "transition": "fade", "transitionSec": 0.5,
+  "segments": [
+    { "note": "开场", "audioPath": "E:\\vo\\1.m4a" },
+    { "note": "中段", "audioPath": "E:\\vo\\2.m4a" },
+    { "note": "收尾", "audioPath": "E:\\vo\\3.m4a" }
+  ]
+}
+```
+
+- 时长只读容器头的 `Duration`，几十毫秒返回，不解码音频；`mp3 / m4a / wav / aac / flac` 都行
+- 优先级：**显式 `durationSec` > 音轨时长 > 默认 6 秒**。想故意留白就在 `durationSec` 里写个大一点的数
+- 分镜里某段没给 `durationSec` 又没给 `audioPath` 时，会直接报错指出「第几段」，不会猜一个长度糊过去
+- 有转场时总时长仍是 `Σ段长 −(段数−1)×转场时长`，回执里按真实时长算好给你
+- 命令行：`--duration audio`（或干脆不写 `--duration`，只给 `--audio`）
+
+实测：3.3s / 2.1s / 4.4s 三条音轨，单段成片 3.300s；三段 + fade 0.5s 成片 8.800s（理论值 8.800s），差值 0.000s。
+
 ## 并发与取消
 
 - **默认同时只跑 1 个任务**：逐帧截图和编码都是整机 CPU，两个并行只会互相拖慢（README 开头的性能表就是这么测出来的）。后提交的任务进队列，回执里直接告诉你「前面还有 N 个任务」。

@@ -17,6 +17,7 @@ import {
   CancelledError,
   muxAudio,
   probePageDuration,
+  probeMediaDuration,
   probeVideo,
   TRANSITION_TYPES,
   type CaptureOptions,
@@ -398,7 +399,8 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
     return 0;
   }
 
-  const durationFlag = asString("duration") ?? "6";
+  const durationFlag = asString("duration");
+  const audioArg = asString("audio");
   let durationSec: number;
   if (durationFlag === "auto") {
     const probed = await probePageDuration({ url, width, height, waitSelector });
@@ -407,8 +409,20 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
       return 3;
     }
     durationSec = probed;
+  } else if (durationFlag === "audio" || (!durationFlag && audioArg)) {
+    // 配音片：片长直接等于音轨真实时长，省得手抄一个对不齐的数字
+    if (!audioArg) {
+      console.error("❌ --duration audio 需要同时给 --audio <音轨路径>");
+      return 2;
+    }
+    try {
+      durationSec = await probeMediaDuration(audioArg);
+    } catch (err) {
+      console.error(`❌ ${err instanceof Error ? err.message : String(err)}`);
+      return 3;
+    }
   } else {
-    durationSec = Number(durationFlag);
+    durationSec = Number(durationFlag ?? "6");
     if (!Number.isFinite(durationSec) || durationSec <= 0) {
       console.error(`❌ --duration 取值不合法：${durationFlag}`);
       return 2;
@@ -585,7 +599,12 @@ server.registerTool(
         .describe("尺寸预设：vertical=1080x1920（抖音）、square=1080x1080、landscape=1920x1080、portrait=1080x1350（小红书）。默认 vertical。"),
       width: z.number().int().min(64).max(4096).optional().describe("自定义宽度，需与 height 同时给"),
       height: z.number().int().min(64).max(4096).optional().describe("自定义高度，需与 width 同时给"),
-      durationSec: z.number().min(0.2).max(180).optional().describe("时长（秒），默认 6"),
+      durationSec: z
+        .number()
+        .min(0.2)
+        .max(180)
+        .optional()
+        .describe("时长（秒），默认 6。不填且给了 audioPath 时按音轨真实时长定片长（配音片首选）"),
       fps: z.number().int().min(1).max(60).optional().describe("帧率，默认 30"),
       startOffsetSec: z.number().min(0).max(3600).optional().describe("从动画第几秒开始截取，默认 0"),
       waitSelector: z.string().optional().describe("等该 CSS 选择器可见后再开拍"),
@@ -637,7 +656,24 @@ server.registerTool(
     }
     const { width, height } = resolveViewport(args.size, args.width, args.height);
     const fps = args.fps ?? 30;
-    const durationSec = args.durationSec ?? 6;
+    // 片长来源优先级：显式 durationSec > 音轨真实时长 > 默认 6 秒。
+    // 配音/口播片子片长几乎总该等于音轨，让调用方少写一次对不齐的数字。
+    let durationSec = args.durationSec;
+    let durationFrom: "explicit" | "audio" | "default" = "explicit";
+    if (durationSec === undefined) {
+      if (args.audioPath) {
+        try {
+          const probed = await probeMediaDuration(args.audioPath);
+          durationSec = Math.min(180, probed);
+          durationFrom = "audio";
+        } catch (err) {
+          return toolError(`❌ 按音轨时长定片长失败：${errorMessage(err)}`);
+        }
+      } else {
+        durationSec = 6;
+        durationFrom = "default";
+      }
+    }
     const stamp = Date.now();
     const id = `r${stamp.toString(36)}`;
     const outputPath = path.join(resolveOutputDir(), `${slugify(args.name ?? "video")}-${stamp}.mp4`);
@@ -777,7 +813,7 @@ server.registerTool(
             text:
               `⏳ ${queued ? "已排队" : "已开始渲染"}，任务 id：${id}\n` +
               (queued ? `前面还有 ${queuedCount()} 个任务（并发上限 ${MAX_CONCURRENT}）\n` : "") +
-              `参数 ${width}x${height} · ${fps}fps · ${durationSec}s（约 ${Math.round(durationSec * fps)} 帧）\n` +
+              `参数 ${width}x${height} · ${fps}fps · ${durationSec}s（约 ${Math.round(durationSec * fps)} 帧${durationFrom === "audio" ? "，时长取自音轨" : ""}）\n` +
               `稍后调用 get_render（jobId: ${id}）查询结果；不想等了就用 cancel_render 取消。`,
           },
         ],
@@ -804,14 +840,19 @@ server.registerTool(
   {
     title: "分镜批量出片（多段渲染 + 自动拼接）",
     description:
-      "【长片用这个】一次调用出整片：按 segments 逐个渲染，再 ffmpeg 拼接成一条 MP4；每段独立编码、单独失败可重试，天然避免客户端超时。两种用法——①同一个页面续切：只给全局 page/html，各段只给 durationSec，第 N 段自动从前面累计时长处接着渲染（不用写 startOffsetSec）；②多页拼装：每段各自给 page 或 html。每段可单独配 audioPath（有任一段带音轨时，其余段自动补等长静音以保持音轨一致）。长片会先返回 jobId，用 get_render 轮询。",
+      "【长片用这个】一次调用出整片：按 segments 逐个渲染，再 ffmpeg 拼接成一条 MP4；每段独立编码、单独失败可重试，天然避免客户端超时。两种用法——①同一个页面续切：只给全局 page/html，各段只给 durationSec，第 N 段自动从前面累计时长处接着渲染（不用写 startOffsetSec）；②多页拼装：每段各自给 page 或 html。每段可单独配 audioPath（有任一段带音轨时，其余段自动补等长静音以保持音轨一致）。**durationSec 可省略：省略时按该段音轨的真实时长定片长**，配音片一段一句、长度自动对齐，不用手抄数字。长片会先返回 jobId，用 get_render 轮询。",
     inputSchema: {
       segments: z
         .array(
           z.object({
             page: z.string().optional().describe("该段的路由或完整 URL，省略则用全局 page"),
             html: z.string().optional().describe("该段的内联 HTML，省略则用全局 html"),
-            durationSec: z.number().min(0.2).max(120).describe("该段时长（秒）"),
+            durationSec: z
+              .number()
+              .min(0.2)
+              .max(120)
+              .optional()
+              .describe("该段时长（秒）。省略时按该段 audioPath 的真实时长；两者都没有则报错"),
             startOffsetSec: z
               .number()
               .min(0)
@@ -883,6 +924,29 @@ server.registerTool(
 
     const { width, height } = resolveViewport(args.size, args.width, args.height);
     const fps = args.fps ?? 30;
+    // 每段片长：显式 durationSec 优先；没给就取该段音轨真实时长（配音片每段长度=该句时长）。
+    // 提前算好，后面所有累计时长、字幕切片、转场 offset 都基于同一份数字，不会各算各的。
+    const segDurations: number[] = [];
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (seg.durationSec !== undefined) {
+        segDurations.push(seg.durationSec);
+        continue;
+      }
+      if (!seg.audioPath) {
+        return toolError(
+          `❌ 第 ${i + 1} 段既没给 durationSec，也没给 audioPath，无法确定这一段多长。\n` +
+            `配音片给 audioPath（自动按音轨时长）；纯画面片给 durationSec。`,
+        );
+      }
+      try {
+        segDurations.push(Math.min(120, await probeMediaDuration(seg.audioPath)));
+      } catch (err) {
+        return toolError(`❌ 第 ${i + 1} 段按音轨定时长失败：${errorMessage(err)}`);
+      }
+    }
+    const segs = segments.map((s, i) => ({ ...s, durationSec: segDurations[i] }));
+    const audioDriven = segments.map((s) => s.durationSec === undefined);
     const stamp = Date.now();
     const id = `sb${stamp.toString(36)}`;
     const outputPath = path.join(
@@ -895,15 +959,15 @@ server.registerTool(
     const job: RenderJob = {
       id,
       status: "queued",
-      url: `分镜 · ${segments.length} 段`,
+      url: `分镜 · ${segs.length} 段`,
       outputPath,
       createdAt: stamp,
-      progress: { done: 0, total: segments.reduce((sum, s) => sum + Math.round(s.durationSec * fps), 0) },
+      progress: { done: 0, total: segs.reduce((sum, s) => sum + Math.round(s.durationSec * fps), 0) },
       controller,
       done: Promise.resolve(),
     };
 
-    const totalSegments = segments.length;
+    const totalSegments = segs.length;
 
     job.done = (async () => {
       const startedAt = Date.now();
@@ -915,13 +979,13 @@ server.registerTool(
         job.status = "running";
         void persistJob(job);
         if (args.page || args.html) globalTarget = await resolveTarget(args);
-        const hasSegmentAudio = segments.some((s) => Boolean(s.audioPath));
+        const hasSegmentAudio = segs.some((s) => Boolean(s.audioPath));
 
         const segmentFiles: string[] = [];
         let cumulative = 0;
 
-        for (let i = 0; i < segments.length; i += 1) {
-          const seg = segments[i];
+        for (let i = 0; i < segs.length; i += 1) {
+          const seg = segs[i];
           const ownTarget = seg.page || seg.html ? await resolveTarget(seg) : undefined;
           const target = ownTarget ?? globalTarget;
           if (!target) throw new Error(`第 ${i + 1} 段找不到可渲染的页面。`);
@@ -960,7 +1024,7 @@ server.registerTool(
               workers: args.workers ?? 1,
               signal: controller.signal,
               onProgress: (done, total) => {
-                const before = segments
+                const before = segs
                   .slice(0, i)
                   .reduce((sum, s) => sum + Math.round(s.durationSec * fps), 0);
                 job.progress = { done: before + done, total: job.progress.total };
@@ -1006,14 +1070,14 @@ server.registerTool(
 
         const concatPath = path.join(workRoot, "concat.mp4");
         const transition =
-          args.transition && args.transition !== "none" && segments.length > 1
+          args.transition && args.transition !== "none" && segs.length > 1
             ? (args.transition as TransitionType)
             : undefined;
 
         if (transition) {
           // 转场必须重编码全片：xfade 要求每段重新解码后逐帧混合
           await concatWithTransition({
-            segments: segments.map((s, i) => ({
+            segments: segs.map((s, i) => ({
               path: segmentFiles[i],
               durationSec: s.durationSec,
             })),
@@ -1049,7 +1113,7 @@ server.registerTool(
         }
 
         const info = await probeVideo(outputPath);
-        job.frames = segments.reduce((sum, s) => sum + Math.round(s.durationSec * fps), 0);
+        job.frames = segs.reduce((sum, s) => sum + Math.round(s.durationSec * fps), 0);
         job.sizeBytes = info.sizeBytes;
         job.elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
         job.status = "done";
@@ -1085,14 +1149,18 @@ server.registerTool(
       new Promise((resolve) => setTimeout(resolve, (args.waitSec ?? 40) * 1000)),
     ]);
 
-    const plan = segments
-      .map((s, i) => `${i + 1}. ${s.note ?? s.page ?? (s.html ? "内联 HTML" : "续切")} · ${s.durationSec}s`)
+    const plan = segs
+      .map(
+        (s, i) =>
+          `${i + 1}. ${s.note ?? s.page ?? (s.html ? "内联 HTML" : "续切")} · ${s.durationSec}s` +
+          (audioDriven[i] ? "（音轨）" : ""),
+      )
       .join("\n");
     const transitionNote =
-      args.transition && args.transition !== "none" && segments.length > 1
+      args.transition && args.transition !== "none" && segs.length > 1
         ? `\n转场：${args.transition} ${(args.transitionSec ?? 0.6).toFixed(2)}s（总时长约 ${(
-            segments.reduce((sum, s) => sum + s.durationSec, 0) -
-            (segments.length - 1) * (args.transitionSec ?? 0.6)
+            segs.reduce((sum, s) => sum + s.durationSec, 0) -
+            (segs.length - 1) * (args.transitionSec ?? 0.6)
           ).toFixed(1)}s）`
         : "";
 
@@ -1686,7 +1754,7 @@ async function main() {
         "  node dist/index.js still  --page /render/demo --at 2 --name cover",
         "  node dist/index.js poster --video renders/demo.mp4 --at 3 --format jpg --name cover",
         "",
-        "命令行的 render 参数：--page --duration(秒或 auto) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --keep-frames",
+        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --keep-frames",
         "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",
         "",
         "环境变量：",
