@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   captureFrames,
   captureStill,
@@ -42,7 +43,7 @@ async function resolveTarget(args: { page?: string; html?: string }): Promise<Re
     const file = path.join(workDir, `inline-${Date.now()}.html`);
     await fs.writeFile(file, args.html, "utf8");
     return {
-      url: `file:///${file.replace(/\\/g, "/")}`,
+      url: pathToFileURL(file).href,
       cleanup: () => fs.rm(file, { force: true }),
     };
   }
@@ -71,7 +72,9 @@ function formatMB(bytes: number): string {
 }
 
 function fileUri(p: string): string {
-  return `file:///${p.replace(/\\/g, "/")}`;
+  // pathToFileURL 会正确编码空格、中文与 Windows 盘符；
+  // 手写 `file:///` + 反斜杠替换在含空格/中文的路径上会生成客户端打不开的 URI。
+  return pathToFileURL(p).href;
 }
 
 /** 工具内部错误统一出口：不抛异常，返回 isError 结果，文案由工具自己组织 */
@@ -114,6 +117,7 @@ function rememberJob(job: RenderJob) {
     const oldest = [...jobs.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
     if (oldest) jobs.delete(oldest.id);
   }
+  void persistJob(job);
 }
 
 function jobSummary(job: RenderJob): string {
@@ -133,6 +137,109 @@ function jobSummary(job: RenderJob): string {
   }
   if (job.status === "error") lines.push(job.error ?? "未知错误");
   return lines.join("\n");
+}
+
+/* ------------------------------ 任务落盘 ------------------------------ */
+/* 任务表只在内存里的话，进程重启 / 客户端重连后 get_render 就查不到成片了。
+   每个任务落一份 JSON 到 workDir/jobs/<id>.json，内存未命中时回读。
+
+   注意：这里用 function 声明（会被提升），所以上面的 rememberJob 可以直接调用。 */
+
+function jobsDir(): string {
+  return path.join(resolveWorkDir(), "jobs");
+}
+
+async function persistJob(job: RenderJob): Promise<void> {
+  const payload = {
+    id: job.id,
+    status: job.status,
+    url: job.url,
+    outputPath: job.outputPath,
+    createdAt: job.createdAt,
+    progress: job.progress,
+    frames: job.frames,
+    sizeBytes: job.sizeBytes,
+    elapsedSec: job.elapsedSec,
+    error: job.error,
+    audioPath: job.audioPath,
+    finishedAt: job.status === "running" ? undefined : Date.now(),
+  };
+  try {
+    await fs.mkdir(jobsDir(), { recursive: true });
+    await fs.writeFile(
+      path.join(jobsDir(), `${job.id}.json`),
+      JSON.stringify(payload, null, 2),
+      "utf8",
+    );
+  } catch {
+    /* 落盘失败不该影响出片，静默放过 */
+  }
+}
+
+/** 从磁盘恢复一个任务；进程重启后遗留的 running 按产物是否落盘判定成败 */
+async function loadJobFromDisk(id: string): Promise<RenderJob | undefined> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(path.join(jobsDir(), `${id}.json`), "utf8");
+  } catch {
+    return undefined;
+  }
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  if (typeof data?.id !== "string" || data.id !== id) return undefined;
+
+  const job: RenderJob = {
+    id,
+    status: (data.status as JobStatus) ?? "error",
+    url: typeof data.url === "string" ? data.url : "",
+    outputPath: typeof data.outputPath === "string" ? data.outputPath : "",
+    createdAt: typeof data.createdAt === "number" ? data.createdAt : Date.now(),
+    progress: (data.progress as { done: number; total: number }) ?? { done: 0, total: 0 },
+    frames: typeof data.frames === "number" ? data.frames : undefined,
+    sizeBytes: typeof data.sizeBytes === "number" ? data.sizeBytes : undefined,
+    elapsedSec: typeof data.elapsedSec === "number" ? data.elapsedSec : undefined,
+    error: typeof data.error === "string" ? data.error : undefined,
+    audioPath: typeof data.audioPath === "string" ? data.audioPath : undefined,
+    done: Promise.resolve(),
+  };
+
+  if (job.status === "running") {
+    const finished =
+      job.outputPath !== "" &&
+      (await fs.stat(job.outputPath).then((s) => s.size > 0).catch(() => false));
+    if (finished) {
+      job.status = "done";
+      job.error = undefined;
+    } else {
+      job.status = "error";
+      job.error = "任务在渲染中途中断（服务进程重启过），需要重新出片。";
+    }
+    void persistJob(job);
+  }
+  return job;
+}
+
+/** 启动时清理过期的任务记录，避免任务目录无限堆积 */
+async function pruneJobRecords(maxAgeDays = 14): Promise<void> {
+  const cutoff = Date.now() - maxAgeDays * 24 * 3600 * 1000;
+  try {
+    const entries = await fs.readdir(jobsDir());
+    await Promise.all(
+      entries
+        .filter((name) => name.endsWith(".json"))
+        .map(async (name) => {
+          const full = path.join(jobsDir(), name);
+          const stat = await fs.stat(full).catch(() => undefined);
+          if (stat && stat.mtimeMs < cutoff) await fs.rm(full, { force: true }).catch(() => undefined);
+        }),
+    );
+  } catch {
+    /* 目录还不存在，忽略 */
+  }
 }
 
 /* ------------------------------ 命令行入口 ------------------------------ */
@@ -239,43 +346,52 @@ async function runCli(command: "render" | "still", argv: string[]): Promise<numb
       if (done % Math.max(1, Math.round(total / 10)) !== 0 && done !== total) return;
       console.error(`  采集 ${done}/${total} 帧`);
     },
+  }).catch(async (err) => {
+    if (!flags["keep-frames"]) await fs.rm(framesDir, { recursive: true, force: true }).catch(() => undefined);
+    throw err;
   });
 
-  await encodeFrames({
-    framesDir,
-    ext: result.ext,
-    fps,
-    outputPath,
-    crf: asNumber("crf"),
-    audioPath: asString("audio"),
-    audioVolume: asNumber("volume"),
-    bgmPath: asString("bgm"),
-    bgmVolume: asNumber("bgm-volume"),
-  });
+  try {
+    await encodeFrames({
+      framesDir,
+      ext: result.ext,
+      fps,
+      outputPath,
+      crf: asNumber("crf"),
+      audioPath: asString("audio"),
+      audioVolume: asNumber("volume"),
+      bgmPath: asString("bgm"),
+      bgmVolume: asNumber("bgm-volume"),
+    });
 
-  const info = await probeVideo(outputPath);
-  const elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
-  if (!flags["keep-frames"]) await fs.rm(framesDir, { recursive: true, force: true });
+    const info = await probeVideo(outputPath);
+    const elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
 
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        output: outputPath,
-        url,
-        width,
-        height,
-        fps,
-        durationSec,
-        frames: result.frames,
-        sizeBytes: info.sizeBytes,
-        elapsedSec,
-      },
-      null,
-      2,
-    ),
-  );
-  return 0;
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          output: outputPath,
+          url,
+          width,
+          height,
+          fps,
+          durationSec,
+          frames: result.frames,
+          sizeBytes: info.sizeBytes,
+          elapsedSec,
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  } finally {
+    // 编码失败也要清掉帧序列，否则一次失败就留下几百 MB
+    if (!flags["keep-frames"]) {
+      await fs.rm(framesDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
 }
 
 /* -------------------------------- MCP 服务 -------------------------------- */
@@ -474,8 +590,15 @@ server.registerTool(
       } catch (err) {
         job.status = "error";
         job.error = err instanceof Error ? err.message : String(err);
+        // 失败也要收拾帧序列：一次 30 秒片的帧能到几百 MB
+        if (!args.keepFrames) {
+          await fs.rm(framesDir, { recursive: true, force: true }).catch(() => undefined);
+        } else {
+          console.error(`[mcp-video] 渲染失败，中间帧保留在 ${framesDir}`);
+        }
       } finally {
         await target.cleanup?.();
+        await persistJob(job);
       }
     })();
 
@@ -568,8 +691,17 @@ server.registerTool(
   },
   async (args, extra) => {
     const { segments } = args;
-    if (!args.page && !args.html && segments.some((s) => !s.page && !s.html)) {
-      throw new Error("有分段既没给 page/html，也没有全局 page/html 可继承。");
+    // 校验失败走 isError 结果，不要 throw：抛出去客户端只看到「tool call failed」，
+    // 拿不到「第几段缺 page」这种可操作的信息。
+    const missing = segments
+      .map((s, i) => ({ i: i + 1, s }))
+      .filter(({ s }) => !s.page && !s.html && !args.page && !args.html);
+    if (missing.length > 0) {
+      return toolError(
+        `❌ 参数不合法：第 ${missing.map(({ i }) => i).join("、")} 段既没有自己的 page/html，` +
+          `也没有全局 page/html 可继承。\n` +
+          `请给这些分段补 page，或在顶层传一个 page 让它们续切同一页面。`,
+      );
     }
 
     const { width, height } = resolveViewport(args.size, args.width, args.height);
@@ -632,16 +764,22 @@ server.registerTool(
                   .slice(0, i)
                   .reduce((sum, s) => sum + Math.round(s.durationSec * fps), 0);
                 job.progress = { done: before + done, total: job.progress.total };
-                if (done === total) {
-                  extra?.sendNotification?.({
-                    method: "notifications/progress",
-                    params: {
-                      progressToken: extra?.requestId ?? id,
-                      progress: before + done,
-                      total: job.progress.total,
-                    },
-                  });
-                }
+                // 与 render_video 统一：只有客户端传了 progressToken 才允许发通知，
+                // 按全片进度约每 10% 报一次，而不是每段结束时才报。
+                const progressToken = extra?._meta?.progressToken;
+                if (progressToken === undefined) return;
+                const step = Math.max(1, Math.round(job.progress.total / 10));
+                const overall = job.progress.done;
+                if (overall !== job.progress.total && overall % step !== 0) return;
+                void extra.sendNotification({
+                  method: "notifications/progress",
+                  params: {
+                    progressToken,
+                    progress: overall,
+                    total: job.progress.total,
+                    message: `第 ${i + 1}/${totalSegments} 段 · ${overall}/${job.progress.total} 帧`,
+                  },
+                });
               },
             });
 
@@ -697,8 +835,15 @@ server.registerTool(
       } catch (err) {
         job.status = "error";
         job.error = err instanceof Error ? err.message : String(err);
+        // 失败时把已渲染的分段与帧一起收掉，只保留 keepFrames 明确要求的情况
+        if (!args.keepFrames) {
+          await fs.rm(workRoot, { recursive: true, force: true }).catch(() => undefined);
+        } else {
+          console.error(`[mcp-video] 分镜失败，中间产物保留在 ${workRoot}`);
+        }
       } finally {
         await globalTarget?.cleanup?.();
+        await persistJob(job);
       }
     })();
 
@@ -770,10 +915,21 @@ server.registerTool(
     },
   },
   async ({ jobId }) => {
-    const job = jobs.get(jobId);
+    if (!/^[A-Za-z0-9_-]+$/.test(jobId)) {
+      return toolError(`❌ 任务 id 不合法：${jobId}`);
+    }
+    // 内存优先，未命中回读磁盘记录（进程重启、客户端重连后仍能查到成片）
+    const job = jobs.get(jobId) ?? (await loadJobFromDisk(jobId));
     if (!job) {
       return {
-        content: [{ type: "text", text: `找不到任务 ${jobId}，可能已过期。用 list_renders 看成片。` }],
+        content: [
+          {
+            type: "text",
+            text:
+              `找不到任务 ${jobId}。任务记录保留 14 天，过期或被清理后无法按 id 查；\n` +
+              `成片本身还在输出目录，用 list_renders 找。`,
+          },
+        ],
         isError: true,
       };
     }
@@ -1109,6 +1265,7 @@ async function main() {
     return;
   }
 
+  await pruneJobRecords();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error(`[mcp-video] v${VERSION} 已就绪（stdio）`);
