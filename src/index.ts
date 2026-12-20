@@ -13,6 +13,8 @@ import {
   concatWithTransition,
   encodeFrames,
   extractFrame,
+  isCancelled,
+  CancelledError,
   muxAudio,
   probePageDuration,
   probeVideo,
@@ -100,7 +102,7 @@ function errorMessage(err: unknown): string {
 
 /* ------------------------------ 渲染任务队列 ------------------------------ */
 
-type JobStatus = "running" | "done" | "error";
+type JobStatus = "queued" | "running" | "done" | "cancelled" | "error";
 
 interface RenderJob {
   id: string;
@@ -114,11 +116,56 @@ interface RenderJob {
   elapsedSec?: number;
   error?: string;
   audioPath?: string;
+  /** 取消失控开关：只对内存里的任务有效 */
+  controller?: AbortController;
   done: Promise<void>;
 }
 
 const jobs = new Map<string, RenderJob>();
 const JOB_KEEP = 50;
+
+/* 并发上限：逐帧截图与编码都是整机 CPU，同时跑两个只会互相拖慢。
+   默认 1，可用 VIDEO_MCP_MAX_CONCURRENCY 调大。 */
+const MAX_CONCURRENT = Math.max(
+  1,
+  Math.round(Number(process.env.VIDEO_MCP_MAX_CONCURRENCY ?? 1)) || 1,
+);
+let activeSlots = 0;
+const slotWaiters: { resolve: () => void; reject: (err: Error) => void; signal?: AbortSignal }[] = [];
+
+function queuedCount(): number {
+  return slotWaiters.length;
+}
+
+function acquireSlot(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new CancelledError());
+  if (activeSlots < MAX_CONCURRENT) {
+    activeSlots += 1;
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    const waiter = { resolve, reject, signal };
+    slotWaiters.push(waiter);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        const i = slotWaiters.indexOf(waiter);
+        if (i >= 0) {
+          slotWaiters.splice(i, 1);
+          reject(new CancelledError());
+        }
+      },
+      { once: true },
+    );
+  });
+}
+
+/** 让出名额：有排队者就直接把名额转给它，activeSlots 不变 */
+function releaseSlot(): void {
+  const next = slotWaiters.shift();
+  if (next) next.resolve();
+  else activeSlots = Math.max(0, activeSlots - 1);
+}
 
 function rememberJob(job: RenderJob) {
   jobs.set(job.id, job);
@@ -130,11 +177,20 @@ function rememberJob(job: RenderJob) {
 }
 
 function jobSummary(job: RenderJob): string {
-  const head = { running: "⏳ 渲染中", done: "🎬 已完成", error: "❌ 失败" }[job.status];
+  const head = {
+    queued: "🕒 排队中",
+    running: "⏳ 渲染中",
+    done: "🎬 已完成",
+    cancelled: "🚫 已取消",
+    error: "❌ 失败",
+  }[job.status];
   const lines = [
     `${head}：${path.basename(job.outputPath)}（任务 ${job.id}）`,
     `来源 ${job.url}`,
   ];
+  if (job.status === "queued") {
+    lines.push(`前面还有 ${queuedCount()} 个任务在排队（并发上限 ${MAX_CONCURRENT}）`);
+  }
   if (job.status === "running") {
     lines.push(`进度 ${job.progress.done}/${job.progress.total} 帧`);
   }
@@ -144,6 +200,7 @@ function jobSummary(job: RenderJob): string {
       job.outputPath,
     );
   }
+  if (job.status === "cancelled") lines.push(job.error ?? "已按请求取消，中间产物已清理。");
   if (job.status === "error") lines.push(job.error ?? "未知错误");
   return lines.join("\n");
 }
@@ -216,7 +273,8 @@ async function loadJobFromDisk(id: string): Promise<RenderJob | undefined> {
     done: Promise.resolve(),
   };
 
-  if (job.status === "running") {
+  // 进程重启后遗留的"排队中/渲染中"都算中断：看产物在不在决定成败
+  if (job.status === "running" || job.status === "queued") {
     const finished =
       job.outputPath !== "" &&
       (await fs.stat(job.outputPath).then((s) => s.size > 0).catch(() => false));
@@ -225,7 +283,7 @@ async function loadJobFromDisk(id: string): Promise<RenderJob | undefined> {
       job.error = undefined;
     } else {
       job.status = "error";
-      job.error = "任务在渲染中途中断（服务进程重启过），需要重新出片。";
+      job.error = "任务在渲染途中随服务进程一起中断了，需要重新出片。";
     }
     void persistJob(job);
   }
@@ -449,6 +507,7 @@ const server = new McpServer(
       "1. check_dev_server 确认 http://localhost:3000 在跑（没跑先 npm run dev）；",
       "2. render_still 出一帧让用户确认构图；",
       "3. render_video 出片，超时返回 jobId 时用 get_render 轮询，成片在 renders 目录，可用 list_renders 找。",
+      "渲染默认单任务串行（并发上限可配），后提交的会排队；不想等了用 cancel_render 取消。",
       "页面需暴露 window.__seek(tMs) 并由 t 纯函数推导画面，不要用 setTimeout / Date.now / Math.random 驱动视觉。",
     ].join("\n"),
   },
@@ -603,6 +662,7 @@ server.registerTool(
       }
     }
 
+    const controller = new AbortController();
     const capture: CaptureOptions = {
       url: target.url,
       width,
@@ -614,6 +674,7 @@ server.registerTool(
       hideSelectors: args.hideSelectors,
       startOffsetSec: args.startOffsetSec,
       workers: args.workers ?? 1,
+      signal: controller.signal,
       onProgress: (done, total) => {
         job.progress = { done, total };
         // 规范：只有客户端在 _meta.progressToken 里要了进度，才允许回通知
@@ -630,18 +691,24 @@ server.registerTool(
 
     const job: RenderJob = {
       id,
-      status: "running",
+      status: "queued",
       url: target.url,
       outputPath,
       createdAt: stamp,
       progress: { done: 0, total: Math.round(durationSec * fps) },
       audioPath: args.audioPath,
+      controller,
       done: Promise.resolve(),
     };
 
     job.done = (async () => {
       const startedAt = Date.now();
+      let holdingSlot = false;
       try {
+        await acquireSlot(controller.signal);
+        holdingSlot = true;
+        job.status = "running";
+        void persistJob(job);
         const captureResult = await captureFrames(capture);
         const captureMs = Date.now() - startedAt;
         await encodeFrames({
@@ -655,6 +722,7 @@ server.registerTool(
           bgmPath: args.bgmPath,
           bgmVolume: args.bgmVolume,
           subtitleFile,
+          signal: controller.signal,
         });
         console.error(
           `[mcp-video] ${id} 采集 ${captureResult.frames} 帧 ${(captureMs / 1000).toFixed(1)}s，编码 ${((Date.now() - startedAt - captureMs) / 1000).toFixed(1)}s`,
@@ -667,15 +735,23 @@ server.registerTool(
         if (!args.keepFrames) await fs.rm(framesDir, { recursive: true, force: true });
         else console.error(`[mcp-video] 中间帧保留在 ${framesDir}`);
       } catch (err) {
-        job.status = "error";
-        job.error = err instanceof Error ? err.message : String(err);
-        // 失败也要收拾帧序列：一次 30 秒片的帧能到几百 MB
+        if (isCancelled(err)) {
+          job.status = "cancelled";
+          job.error = "已按请求取消：浏览器已关闭、帧序列已清理。";
+        } else {
+          job.status = "error";
+          job.error = err instanceof Error ? err.message : String(err);
+        }
+        // 取消/失败都要收拾帧序列：一次 30 秒片的帧能到几百 MB
         if (!args.keepFrames) {
           await fs.rm(framesDir, { recursive: true, force: true }).catch(() => undefined);
         } else {
           console.error(`[mcp-video] 渲染失败，中间帧保留在 ${framesDir}`);
         }
+        // 取消时顺手删掉可能残留的半成品文件
+        if (job.status === "cancelled") await fs.rm(outputPath, { force: true }).catch(() => undefined);
       } finally {
+        if (holdingSlot) releaseSlot();
         // 字幕中间文件跟着帧一起收掉
         await fs.rm(subtitleDir, { recursive: true, force: true }).catch(() => undefined);
         await target.cleanup?.();
@@ -688,19 +764,21 @@ server.registerTool(
     const waitMs = (args.waitSec ?? 40) * 1000;
     await Promise.race([job.done, new Promise((resolve) => setTimeout(resolve, waitMs))]);
 
-    if (job.status === "error") {
+    if (job.status === "error" || job.status === "cancelled") {
       return { content: [{ type: "text", text: jobSummary(job) }], isError: true };
     }
 
     if (job.status !== "done") {
+      const queued = job.status === "queued";
       return {
         content: [
           {
             type: "text",
             text:
-              `⏳ 已开始渲染，任务 id：${id}\n` +
+              `⏳ ${queued ? "已排队" : "已开始渲染"}，任务 id：${id}\n` +
+              (queued ? `前面还有 ${queuedCount()} 个任务（并发上限 ${MAX_CONCURRENT}）\n` : "") +
               `参数 ${width}x${height} · ${fps}fps · ${durationSec}s（约 ${Math.round(durationSec * fps)} 帧）\n` +
-              `稍后调用 get_render（jobId: ${id}）查询结果。`,
+              `稍后调用 get_render（jobId: ${id}）查询结果；不想等了就用 cancel_render 取消。`,
           },
         ],
       };
@@ -813,13 +891,15 @@ server.registerTool(
     );
     const workRoot = path.join(resolveWorkDir(), id);
 
+    const controller = new AbortController();
     const job: RenderJob = {
       id,
-      status: "running",
+      status: "queued",
       url: `分镜 · ${segments.length} 段`,
       outputPath,
       createdAt: stamp,
       progress: { done: 0, total: segments.reduce((sum, s) => sum + Math.round(s.durationSec * fps), 0) },
+      controller,
       done: Promise.resolve(),
     };
 
@@ -828,7 +908,12 @@ server.registerTool(
     job.done = (async () => {
       const startedAt = Date.now();
       let globalTarget: ResolvedTarget | undefined;
+      let holdingSlot = false;
       try {
+        await acquireSlot(controller.signal);
+        holdingSlot = true;
+        job.status = "running";
+        void persistJob(job);
         if (args.page || args.html) globalTarget = await resolveTarget(args);
         const hasSegmentAudio = segments.some((s) => Boolean(s.audioPath));
 
@@ -873,6 +958,7 @@ server.registerTool(
               hideSelectors: seg.hideSelectors,
               startOffsetSec,
               workers: args.workers ?? 1,
+              signal: controller.signal,
               onProgress: (done, total) => {
                 const before = segments
                   .slice(0, i)
@@ -908,6 +994,7 @@ server.registerTool(
               silenceSec: hasSegmentAudio && !seg.audioPath ? seg.durationSec : undefined,
               trimSec: seg.durationSec,
               subtitleFile: segSubtitle,
+              signal: controller.signal,
             });
 
             segmentFiles.push(segOutput);
@@ -937,6 +1024,7 @@ server.registerTool(
             hasAudio: hasSegmentAudio,
             fps,
             crf: args.crf,
+            signal: controller.signal,
           });
         } else {
           await concatSegments({
@@ -970,15 +1058,22 @@ server.registerTool(
         );
         if (!args.keepFrames) await fs.rm(workRoot, { recursive: true, force: true });
       } catch (err) {
-        job.status = "error";
-        job.error = err instanceof Error ? err.message : String(err);
+        if (isCancelled(err)) {
+          job.status = "cancelled";
+          job.error = "已按请求取消：正在跑的浏览器/ffmpeg 已被终止，分段与帧已清理。";
+        } else {
+          job.status = "error";
+          job.error = err instanceof Error ? err.message : String(err);
+        }
         // 失败时把已渲染的分段与帧一起收掉，只保留 keepFrames 明确要求的情况
         if (!args.keepFrames) {
           await fs.rm(workRoot, { recursive: true, force: true }).catch(() => undefined);
         } else {
           console.error(`[mcp-video] 分镜失败，中间产物保留在 ${workRoot}`);
         }
+        if (job.status === "cancelled") await fs.rm(outputPath, { force: true }).catch(() => undefined);
       } finally {
+        if (holdingSlot) releaseSlot();
         await globalTarget?.cleanup?.();
         await persistJob(job);
       }
@@ -1005,15 +1100,21 @@ server.registerTool(
       return { content: [{ type: "text", text: `❌ 分镜渲染失败\n${job.error}` }], isError: true };
     }
 
+    if (job.status === "cancelled") {
+      return { content: [{ type: "text", text: jobSummary(job) }], isError: true };
+    }
+
     if (job.status !== "done") {
+      const queued = job.status === "queued";
       return {
         content: [
           {
             type: "text",
             text:
-              `⏳ 分镜渲染已开始，任务 id：${id}\n${plan}\n` +
+              `⏳ ${queued ? "已排队" : "分镜渲染已开始"}，任务 id：${id}\n${plan}\n` +
+              (queued ? `前面还有 ${queuedCount()} 个任务（并发上限 ${MAX_CONCURRENT}）\n` : "") +
               `共 ${job.progress.total} 帧 · ${width}x${height} · ${fps}fps\n` +
-              `稍后调用 get_render（jobId: ${id}）取成片。`,
+              `稍后调用 get_render（jobId: ${id}）取成片；不想等了用 cancel_render 取消。`,
           },
         ],
       };
@@ -1043,14 +1144,14 @@ server.registerTool(
   "get_render",
   {
     title: "查询渲染任务",
-    description: "按 jobId 查渲染进度与成片路径。任务完成后返回视频文件。",
+    description: "按 jobId 查渲染进度与成片路径。任务完成后返回视频文件。status 可能是 queued / running / done / cancelled / error。",
     annotations: { readOnlyHint: true, idempotentHint: true },
     inputSchema: {
       jobId: z.string().describe("render_video 返回的任务 id"),
     },
     outputSchema: {
       jobId: z.string(),
-      status: z.enum(["running", "done", "error"]),
+      status: z.enum(["queued", "running", "done", "cancelled", "error"]),
       progress: z.object({ done: z.number(), total: z.number() }),
       frames: z.number().optional(),
       sizeBytes: z.number().optional(),
@@ -1107,6 +1208,80 @@ server.registerTool(
         },
       ],
       structuredContent: data,
+    };
+  },
+);
+
+server.registerTool(
+  "cancel_render",
+  {
+    title: "取消渲染任务",
+    description:
+      "取消排队中或正在跑的渲染任务（含分镜）。排队中的会直接从队列剔除；在跑的会关掉浏览器、杀掉 ffmpeg，并清理帧序列与半成品文件。已完成的成片不会被删除。",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      jobId: z.string().describe("要取消的任务 id（render_video / render_storyboard 返回的那个）"),
+    },
+  },
+  async ({ jobId }) => {
+    if (!/^[A-Za-z0-9_-]+$/.test(jobId)) {
+      return toolError(`❌ 任务 id 不合法：${jobId}`);
+    }
+    const job = jobs.get(jobId);
+    if (!job) {
+      // 磁盘上有记录但不在内存 = 本进程没在跑它
+      const persisted = await loadJobFromDisk(jobId);
+      if (!persisted) return toolError(`❌ 找不到任务 ${jobId}`);
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `任务 ${jobId} 当前状态是 ${persisted.status}，没有可取消的进行中任务。\n` +
+              (persisted.status === "done" ? `成片：${persisted.outputPath}` : "可以用 get_render 看详情。"),
+          },
+        ],
+      };
+    }
+
+    if (job.status === "done") {
+      return {
+        content: [
+          { type: "text", text: `任务 ${jobId} 已经完成了，不需要取消。\n成片：${job.outputPath}` },
+        ],
+      };
+    }
+    if (job.status === "error" || job.status === "cancelled") {
+      return { content: [{ type: "text", text: jobSummary(job) }] };
+    }
+
+    const wasQueued = job.status === "queued";
+    job.error = wasQueued
+      ? "已按请求取消（还没开始跑，直接从队列移除）。"
+      : "已按请求取消：浏览器已关闭，ffmpeg 已终止。";
+    job.controller?.abort();
+
+    // 等它真正收尾（关浏览器、杀 ffmpeg、清帧）再回话，避免用户马上重发又抢到脏状态
+    const settled = await Promise.race([
+      job.done.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 15_000)),
+    ]);
+
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            `${settled ? "✅" : "⏳"} ${wasQueued ? "已从队列移除" : "已中止"}任务 ${jobId}\n` +
+            `状态：${job.status}${settled ? "" : `（还在收尾，稍后用 get_render 确认）`}\n` +
+            `帧序列与半成品已清理；正在跑别的任务时名额已释放。`,
+        },
+      ],
     };
   },
 );

@@ -61,6 +61,7 @@ npx @dao-ai/mcp-video still  --page /render/demo --at 1.5 --name cover
 | `render_storyboard` | 分镜批量：多段渲染 + 自动拼接成一条长片 |
 | `extract_frames` | 从成片里按时间点抽帧出 PNG/JPG，做封面或核对画面 |
 | `get_render` | 按 `jobId` 查进度 / 取成片 |
+| `cancel_render` | 取消排队中或正在跑的渲染，清理中间产物 |
 | `list_renders` | 列出输出目录里的成片与静帧 |
 
 ### 提示词模板（客户端里打 `/` 就有）
@@ -162,6 +163,13 @@ extract_frames { "videoPath": "E:\\ai\\mcp-video\\renders\\demo.mp4", "atSec": [
 ```powershell
 node dist/index.js poster --at 3 --format jpg --name cover
 ```
+
+## 并发与取消
+
+- **默认同时只跑 1 个任务**：逐帧截图和编码都是整机 CPU，两个并行只会互相拖慢（README 开头的性能表就是这么测出来的）。后提交的任务进队列，回执里直接告诉你「前面还有 N 个任务」。
+- 确实要并行，用 `VIDEO_MCP_MAX_CONCURRENCY=2` 提高上限。
+- **`cancel_render { jobId }`**：排队中的从队列直接剔除；在跑的会关掉浏览器、杀掉 ffmpeg，并清理帧序列与半成品文件，名额立刻释放给下一个。实测中止一个跑了 3 秒的 20 秒片耗时约 **370ms**。
+- 任务状态：`queued` / `running` / `done` / `cancelled` / `error`，都能用 `get_render` 查；取消**不会**删除已完成的成片。
 
 ## 场景页面的写法
 
@@ -275,6 +283,7 @@ OpenClaw 接入（Windows 与 WSL 两套）：[docs/mcp-usage.md](docs/mcp-usage
 | `VIDEO_MCP_BASE_URL` | `http://localhost:3000` | Next.js 服务地址 |
 | `VIDEO_MCP_OUTPUT_DIR` | `./renders` | 成片输出目录 |
 | `VIDEO_MCP_WORK_DIR` | 系统临时目录 | 帧序列临时目录 |
+| `VIDEO_MCP_MAX_CONCURRENCY` | `1` | 同时渲染的任务数上限，超出的排队 |
 | `CHROME_PATH` | 自动探测 Chrome/Edge | 浏览器可执行文件 |
 | `FFMPEG_PATH` | `ffmpeg` | ffmpeg 可执行文件 |
 

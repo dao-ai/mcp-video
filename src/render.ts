@@ -6,6 +6,23 @@ import { resolveBrowserPath, resolveFfmpegPath } from "./env.js";
 
 export type FrameFormat = "jpeg" | "png";
 
+/** 任务被取消时抛这个，调用方据此区分"失败"和"用户主动取消" */
+export class CancelledError extends Error {
+  constructor(message = "任务已取消") {
+    super(message);
+    this.name = "CancelledError";
+  }
+}
+
+export function isCancelled(err: unknown): boolean {
+  return err instanceof CancelledError || (err instanceof Error && err.name === "CancelledError");
+}
+
+/** 每个帧/每个子进程之间检查一次，取消能在一两帧内生效 */
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new CancelledError();
+}
+
 export interface CaptureOptions {
   /** 目标页面地址（http 或 file://） */
   url: string;
@@ -29,6 +46,8 @@ export interface CaptureOptions {
   hideSelectors?: string[];
   /** 起始时间偏移，便于从动画中段开拍 */
   startOffsetSec?: number;
+  /** 取消信号：中止后最多再跑完当前帧就退出，浏览器在 finally 里关掉 */
+  signal?: AbortSignal;
   onProgress?: (done: number, total: number) => void;
 }
 
@@ -59,6 +78,8 @@ export interface EncodeOptions {
    * 调用 ffmpeg，只把文件名写进 filtergraph，绕开 Windows 盘符冒号的转义问题。
    */
   subtitleFile?: string;
+  /** 取消信号：中止时直接杀掉 ffmpeg 子进程 */
+  signal?: AbortSignal;
 }
 
 /** 注入到页面里的"时钟控制"：把所有动画/视频定位到任意时刻，实现逐帧可复现 */
@@ -193,6 +214,7 @@ export async function captureFrames(opts: CaptureOptions): Promise<CaptureResult
 
     const worker = async (page: Page, workerIndex: number) => {
       for (let i = workerIndex; i < total; i += workerCount) {
+        throwIfAborted(opts.signal);
         const tMs = offsetMs + Math.round((i * 1000) / opts.fps);
         await page.evaluate(async (t: number) => {
           (window as unknown as { __mcpSeek: (v: number) => void }).__mcpSeek(t);
@@ -271,17 +293,42 @@ export async function probePageDuration(
 function run(
   cmd: string,
   args: string[],
-  opts: { cwd?: string } = {},
+  opts: { cwd?: string; signal?: AbortSignal } = {},
 ): Promise<{ code: number; stderr: string }> {
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new CancelledError());
+      return;
+    }
     const child = spawn(cmd, args, { windowsHide: true, cwd: opts.cwd });
     let stderr = "";
+    let cancelled = false;
+
+    const onAbort = () => {
+      cancelled = true;
+      try {
+        child.kill();
+      } catch {
+        /* 进程可能已退出 */
+      }
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => opts.signal?.removeEventListener("abort", onAbort);
+
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
       if (stderr.length > 20_000) stderr = stderr.slice(-20_000);
     });
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code: code ?? -1, stderr }));
+    child.on("error", (err) => {
+      cleanup();
+      reject(err);
+    });
+    child.on("close", (code) => {
+      cleanup();
+      // 被取消时子进程是被杀掉的，退出码没意义，别当成编码失败
+      if (cancelled) reject(new CancelledError("任务已取消，ffmpeg 已终止"));
+      else resolve({ code: code ?? -1, stderr });
+    });
   });
 }
 
@@ -405,7 +452,11 @@ export async function encodeFrames(opts: EncodeOptions): Promise<void> {
 
   args.push(opts.outputPath);
 
-  const { code, stderr } = await run(resolveFfmpegPath(), args, { cwd: ffmpegCwd });
+  throwIfAborted(opts.signal);
+  const { code, stderr } = await run(resolveFfmpegPath(), args, {
+    cwd: ffmpegCwd,
+    signal: opts.signal,
+  });
   if (code !== 0) {
     const hint = opts.subtitleFile
       ? "\n提示：烧字幕依赖 ffmpeg 的 libass 支持，可用 `ffmpeg -filters | findstr subtitles` 确认。"
@@ -489,6 +540,7 @@ export async function concatWithTransition(opts: {
   hasAudio: boolean;
   fps?: number;
   crf?: number;
+  signal?: AbortSignal;
 }): Promise<void> {
   const { segments, transition } = opts;
   if (segments.length < 2) {
@@ -565,7 +617,7 @@ export async function concatWithTransition(opts: {
     opts.outputPath,
   );
 
-  const { code, stderr } = await run(resolveFfmpegPath(), args);
+  const { code, stderr } = await run(resolveFfmpegPath(), args, { signal: opts.signal });
   if (code !== 0) {
     throw new Error(
       `转场拼接失败（transition=${transition}, ${d.toFixed(2)}s，exit ${code}）：${stderr.slice(-1500)}\n` +
