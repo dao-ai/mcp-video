@@ -24,6 +24,7 @@ import {
   type TransitionType,
 } from "./render.js";
 import { prepareSubtitleFile, subtitleFileName } from "./subtitles.js";
+import { formatDoctorReport, runDoctor } from "./doctor.js";
 import { resolveBaseUrl, resolveOutputDir, resolveWorkDir, slugify } from "./env.js";
 
 // 版本号只留一份：从 package.json 读，避免常量与发包版本不同步。
@@ -518,6 +519,7 @@ const server = new McpServer(
   {
     instructions: [
       "把 Next.js 页面渲染成 MP4 的服务。出片流程固定为三步：",
+      "0. 出片报错、或换到新机器第一次用，先跑 doctor 自检环境（ffmpeg 滤镜/编码器、浏览器、目录可写、页面服务），它会把修复建议一起给出来；",
       "1. check_dev_server 确认 http://localhost:3000 在跑（没跑先 npm run dev）；",
       "2. render_still 出一帧让用户确认构图；",
       "3. render_video 出片，超时返回 jobId 时用 get_render 轮询，成片在 renders 目录，可用 list_renders 找。",
@@ -1355,6 +1357,36 @@ server.registerTool(
 );
 
 server.registerTool(
+  "doctor",
+  {
+    title: "环境自检",
+    description:
+      "出片前先自检：ffmpeg 版本与字幕/转场滤镜、编码器、浏览器、输出与临时目录可写性及剩余空间、页面服务是否连得上、并发上限、遗留任务记录。返回逐项结论与修复建议，不会改动任何东西。",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      json: z.boolean().optional().describe("返回 JSON 而不是排版好的文本"),
+    },
+  },
+  async ({ json }) => {
+    const report = await runDoctor(VERSION);
+    return {
+      content: [
+        {
+          type: "text",
+          text: json ? JSON.stringify(report, null, 2) : formatDoctorReport(report),
+        },
+      ],
+      structuredContent: report as unknown as Record<string, unknown>,
+    };
+  },
+);
+
+server.registerTool(
   "render_still",
   {
     title: "渲染单帧静图",
@@ -1735,6 +1767,14 @@ server.registerPrompt(
 
 async function main() {
   const sub = process.argv[2];
+  if (sub === "doctor") {
+    const json = process.argv.includes("--json");
+    const report = await runDoctor(VERSION);
+    if (json) console.log(JSON.stringify(report, null, 2));
+    else console.log(formatDoctorReport(report));
+    process.exitCode = report.summary.fail > 0 ? 1 : 0;
+    return;
+  }
   if (sub === "render" || sub === "still" || sub === "poster") {
     process.exitCode = await runCli(sub, process.argv.slice(3));
     return;
@@ -1753,6 +1793,8 @@ async function main() {
         "  node dist/index.js render --page /render/demo --duration auto --name demo",
         "  node dist/index.js still  --page /render/demo --at 2 --name cover",
         "  node dist/index.js poster --video renders/demo.mp4 --at 3 --format jpg --name cover",
+        "  node dist/index.js doctor             （环境自检：ffmpeg / 浏览器 / 目录 / 页面服务）",
+        "  node dist/index.js doctor --json      （机器可读，供脚本判退出码）",
         "",
         "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --keep-frames",
         "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",

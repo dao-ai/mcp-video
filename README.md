@@ -42,6 +42,28 @@ npx @dao-ai/mcp-video render --page /render/demo --duration 8 --size vertical --
 npx @dao-ai/mcp-video still  --page /render/demo --at 1.5 --name cover
 ```
 
+## 环境自检（`doctor`）
+
+换新机器、或者出片报错时先跑这个，别等渲染到一半才发现缺 ffmpeg 或者盘写不进去：
+
+```powershell
+node dist/index.js doctor          # 人读报告
+node dist/index.js doctor --json   # 机器可读，退出码：有 ❌ 为 1
+```
+
+MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能让它跑。
+
+它逐项实测并给出修法：
+
+- **Node.js** 版本是否 ≥ 20
+- **ffmpeg** 能否执行、版本行是否正常；`subtitles` / `ass` / `xfade` / `acrossfade` / `amix` 五个滤镜在不在（缺 `subtitles` 只是字幕烧录不可用，属于 ⚠️；缺 `xfade` 则转场直接不可用，属于 ❌）；`libx264` / `aac` 编码器
+- **ffprobe** 在不在（本服务不依赖它，缺了只是 ⚠️）
+- **浏览器**能否找到 Chrome/Edge
+- **成片输出目录、临时帧目录**能否真的写进去（临时写一个探针文件再删），以及剩余磁盘空间（< 2 GB 报 ⚠️）
+- **页面服务**能否连上（`VIDEO_MCP_BASE_URL`）；只出内联 HTML 时连不上也只是 ⚠️
+- **并发上限**取值是否合法（`abc` 这种会被当成 1，提示你改）
+- **遗留任务记录**条数与最老记录天数（14 天前的会在启动时自动清理）
+
 ## 工作原理
 
 ```
@@ -62,6 +84,7 @@ npx @dao-ai/mcp-video still  --page /render/demo --at 1.5 --name cover
 | `extract_frames` | 从成片里按时间点抽帧出 PNG/JPG，做封面或核对画面 |
 | `get_render` | 按 `jobId` 查进度 / 取成片 |
 | `cancel_render` | 取消排队中或正在跑的渲染，清理中间产物 |
+| `doctor` | 环境自检：ffmpeg 滤镜/编码器、浏览器、目录可写与空间、页面服务 |
 | `list_renders` | 列出输出目录里的成片与静帧 |
 
 ### 提示词模板（客户端里打 `/` 就有）
