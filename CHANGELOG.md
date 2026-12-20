@@ -1,0 +1,185 @@
+# 更新日志
+
+本文件记录 `@dao-ai/mcp-video` 的公开变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+- **MCP 工具 / 参数变化** → minor（0.x 阶段也照此递增）
+- **纯修复、纯性能** → patch
+- 破坏性变更（参数改名、默认值改动导致行为不同）会在当条里明确写「不兼容」
+
+## [Unreleased]
+
+（暂无）
+
+## [0.12.0] - 2026-12-20
+
+### 新增
+
+- `render_video` / CLI 支持 **透明底视频**（`transparent` / `--transparent`）：输出 `.webm`，VP9 + `yuva420p`，可直接叠在实拍画面上。
+  - 采集端：CDP 在**截图会话**上把默认背景色 alpha 置 0（`Emulation.setDefaultBackgroundColorOverride`），并用 CSS 压掉 `html/body/#__next/main` 的背景；帧强制 PNG（JPEG 无 alpha）。
+  - 编码端：`libvpx-vp9 -pix_fmt yuva420p -b:v 0 -crf 28 -auto-alt-ref 0 -row-mt 1`；webm 不带 `-movflags +faststart`；有音频时改 `libopus 128k`（webm 不收 AAC）。
+  - 透明底自动禁用分片（拼接会打断 alpha 链），`shards` 在 `transparent` 下收敛为 1。
+- `render_video` / CLI 支持 **多比例一次出**（`sizes` / `--sizes`）：`vertical` / `square` / `landscape` / `portrait` 按数组顺序各渲一份，文件名带 `-<预设>` 后缀。
+  - 每份按自身宽高重新排版字幕（字号、底边距随高度缩放）。
+  - 回执返回多条 `resource_link`，任务记录新增 `outputPaths`；失败/取消时全部半成品一起清。
+- `doctor` 新增「透明底编码器」检查（`libvpx-vp9` / `libopus`，缺了只报 ⚠️，不影响普通出片），本机现为 12 项。
+
+### 变更
+
+- `planShards` 之外新抽出 `planSizeTargets` / `resolveViewport` / `SIZE_PRESETS` 到 `src/render.ts`，MCP 与 CLI 共用一套比例逻辑。
+- CLI 输出的 JSON 新增 `outputs`（每份的路径/尺寸/帧数/体积）与 `transparent` 字段。
+
+### 修复
+
+- 修复透明底第一版失效：背景色覆写发在一个用完即 detach 的 CDP 会话上时不生效，PNG 仍是不带 alpha 的 `rgb24`。改为在截图会话上发覆写后恢复正常。
+
+### 测试
+
+- 新增 4 个 `planSizeTargets` 用例（单份回退、顺序与 tag、空数组、预设宽高均为偶数），合计 **58 例 / 14 suite**。
+
+### 实测
+
+- 1080×1920 / 30 fps / 1 秒：采集帧 94.9% 全透明，成片 webm 解码后 94.6% 全透明；带音轨 `vp9 + opus 48 kHz`、响度 −16.8 dB。
+- 三份比例各 60 帧，合计 30 s（同一时刻只渲一份）。
+
+## [0.11.0] - 2026-12-20
+
+### 新增
+
+- **分片并行**（`shards` / `--shards`）：把总帧数切成 N 段连续区间，每段各起一个浏览器 + 一个 ffmpeg 管道（帧直接进 stdin），分段出好后无损拼接，最后统一混音。
+  - 每片至少 60 帧（2 秒）才启分片，片数上限 4；与 `workers`、`keepFrames` 互斥。
+  - 分片时字幕按时间窗切片（`prepareSubtitleFile` 的 `window`），跨片的一句能正确平移。
+
+### 性能
+
+- 1080×1920 / 30 fps / 8 核：15 秒 450 帧 46.2 s → 2 片 36.4 s（−21%）/ 3 片 **34.8 s（−25%）** / 4 片 41.5 s（−10%）；20 秒 600 帧 58.2 s → 46.4 s（−20%）。天花板 20–25%，做不到 1.5–2 倍。
+
+### 测试
+
+- 新增 `planShards` 切分用例（整除、除不尽、上限 4、片数不超过帧数）。
+
+## [0.10.0] - 2026-12-20
+
+### 新增
+
+- **音频混音**：`buildAudioGraph` 纯函数拼装滤镜图，支持旁白淡入（默认 0.3 s）/ 淡出（0.5 s）、BGM 循环铺满、BGM ducking（旁白出现时压低 BGM）、`loudnorm` 响度归一到 −14 LUFS（可关）。
+- 新增参数：`audioFadeIn` / `audioFadeOut` / `loudnorm` / `duckBgm` / `bgmVolume`（CLI 对应 `--audio-fade-in` / `--audio-fade-out` / `--loudnorm` / `--no-loudnorm` / `--no-duck` / `--bgm-volume`）。
+
+### 修复
+
+- ducking 第一版测不出效果：ffmpeg `sine` 源只有 1/8 振幅，输入太安静没触发阈值；顺带把 sidechain 阈值从 0.05 调到 0.02（≈−34 dBFS），ratio 6 / attack 20 / release 250。
+
+### 实测
+
+- 默认开场 −32.0 dB / 中段 −15.7 dB / 结尾 −29.4 dB，整片 **−14.0 LUFS**；全关对照 −48.8 dB 平坦、−46.7 LUFS；ducking 开 −16.4 dB vs 关 −14.9 dB。
+
+## [0.9.0] - 2026-12-20
+
+### 新增
+
+- 单元测试（`node:test`，`tsconfig.test.json` 编到 `.test-build/`）+ ESLint flat config（type-aware 规则），CI 增加 `lint` 与 `test` 两步。
+- `npm run typecheck` / `npm run lint` / `npm test` 三条本地检查命令。
+
+### 文档
+
+- README 增加「测试与代码检查」章节，写明 `node --test` 必须传 glob（传目录会 `MODULE_NOT_FOUND`）。
+
+## [0.8.0] - 2026-12-20
+
+### 新增
+
+- **成片目录清理与配额**（`clean_renders` 工具 + `cleanup.ts`）：按「总配额」与「保留天数」两刀清理，另有「最新 N 个保护」与 dry-run 预演两道保险；只删本服务命名规则的文件，残留临时帧目录一并收拾但保留 `jobs/`。
+- 环境变量：`VIDEO_MCP_OUTPUT_QUOTA_GB`（5）、`VIDEO_MCP_OUTPUT_KEEP_DAYS`（7）、`VIDEO_MCP_KEEP_LATEST`（10）。
+
+## [0.7.0] - 2026-12-20
+
+### 新增
+
+- **边采边编**：单页面采集且不留帧时，截图直接写进 ffmpeg 的 stdin（`-f image2pipe -vcodec mjpeg`），采集与编码重叠。
+- 截图改用 CDP `Page.captureScreenshot`（`optimizeForSpeed`），1080×1920 实测 95 ms/帧 → 74 ms/帧，画质差异在 0.01 MB 内。
+
+### 性能
+
+- 整体出片提速 3–15%（长片更明显）。
+
+## [0.6.0] - 2026-12-20
+
+### 新增
+
+- **`doctor` 环境自检**（CLI `node dist/index.js doctor [--json]` + 同名 MCP 工具）：Node 版本、ffmpeg 可执行性与 5 个滤镜、编码器、ffprobe、Chrome、输出/临时目录可写与剩余空间、页面服务连通、并发上限、遗留任务记录条数；每项带修法提示。
+
+## [0.5.0] - 2026-12-20
+
+### 新增
+
+- **音画自动对齐**：`durationSec` 省略且给了 `audioPath` 时，用 `probeMediaDuration` 读音轨容器头定片长（上限 180 s）；优先级为 显式时长 > 音轨真实时长 > 默认 6 秒。
+
+## [0.4.0] - 2026-12-20
+
+### 新增
+
+- **并发上限**：`VIDEO_MCP_MAX_CONCURRENCY`（默认 1）控制同时运行的任务数，超出的排队并回报前面还有几个。
+- **`cancel_render`**：取消排队中或正在跑的任务，关浏览器、清帧序列与半成品文件（实测中止 370 ms）。
+
+## [0.3.0] - 2026-12-20
+
+### 新增
+
+- **分镜转场**：14 种转场（fade / dissolve / fadeblack / slideleft / wipeleft 等），视频链 `xfade`、音频链 `acrossfade`，时长自动从相邻两段各让出一半。
+
+## [0.2.0] - 2026-12-20
+
+### 新增
+
+- **字幕烧录**：SRT / VTT → ASS，`subtitles`（内联文本）与 `subtitlesPath`（文件）两种入口；字号与底边距随画面高度缩放，花括号转义、`\N` 换行；分镜模式按段自动切片。
+- **抽帧**：`extract_frames` 工具按时间点从成片导出 PNG/JPG（做封面、核画面）；CLI 增加 `poster`。
+
+## [0.1.1] - 2026-12-20
+
+### 修复
+
+- 渲染失败/取消时清理帧目录，不再留几百 MB 中间帧。
+- 分镜参数校验失败改为返回 `isError`，而不是让调用方拿到一段看似正常的结果。
+- 进度通知严格按规范：只有客户端在 `_meta.progressToken` 里要了才发。
+- 任务记录落盘（`workDir/jobs/<id>.json`），进程重启或客户端重连后 `get_render` 仍能查到成片。
+- 成片 `file://` URI 正确转义（路径含空格/中文不再拼坏）。
+
+### 变更
+
+- `VERSION` 改为从 `package.json` 读取，避免版本号两处不一致。
+
+## [0.1.0] - 2026-12-19
+
+首个公开版本（npm public）。
+
+### 新增
+
+- MCP 服务（stdio）：`check_dev_server`、`render_video`、`render_storyboard`、`render_still`、`get_render`、`list_renders`。
+- 逐帧渲染：Playwright 驱动本机 Chrome 定位动画（`window.__seek(tMs)` / CSS 动画 / `<video>`），逐帧 JPEG 截图，ffmpeg 编码 H.264 MP4，可混入整轨音频。
+- 分镜批量：多段渲染后自动拼接成一条长片。
+- 命令行出片入口（`render` / `still`），供计划任务使用。
+- 提示词模板（客户端里打 `/` 即可），示例 `examples/inline-motion.html`、`examples/storyboard-30s.json`。
+- Next.js 画布 `site/`（示例页 `/render/demo`）随包提供。
+
+### 文档
+
+- 安装（npm / OpenClaw WSL）、客户端配置、环境变量、目录清理、实测性能。
+
+## 0.1.0 之前（2026-12-18 ~ 12-19，内部迭代）
+
+- 项目由「机枢日报」视频流水线拆分而来，先叫 `nextjs-video-mcp`，后统一命名为 `mcp-video`；日报相关流水线已迁出到独立仓库，本仓库只保留通用渲染能力。
+- 期间踩过并修掉的坑：出片前预热页面、退出码 3 自动重试、子进程输出强制 UTF-8、BGM 前段听不见（`dynaudnorm`）、CI 与 self-hosted runner 搭建。
+
+[Unreleased]: https://github.com/dao-ai/mcp-video/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/dao-ai/mcp-video/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/dao-ai/mcp-video/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/dao-ai/mcp-video/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/dao-ai/mcp-video/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/dao-ai/mcp-video/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/dao-ai/mcp-video/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/dao-ai/mcp-video/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/dao-ai/mcp-video/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/dao-ai/mcp-video/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/dao-ai/mcp-video/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/dao-ai/mcp-video/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/dao-ai/mcp-video/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/dao-ai/mcp-video/releases/tag/v0.1.0

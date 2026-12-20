@@ -8,6 +8,8 @@
 
 不是录屏：每一帧都把页面时钟拨到确定时刻再截图，所以**不卡、不掉帧、可复现**，同一份页面渲染两次结果完全一致。
 
+版本变更见 [CHANGELOG.md](./CHANGELOG.md)。
+
 ## 安装（npm）
 
 ```bash
@@ -552,6 +554,7 @@ npm version patch --no-git-tag-version     # 或 minor / 指定具体版本号
 npm run build
 node test/ci-smoke.mjs                     # 需要本机 Chrome + ffmpeg
 
+# 先把 CHANGELOG.md 的 [Unreleased] 落成 [x.y.z] - 日期，再提交
 git add -A
 git commit -m "chore(release): x.y.z"
 git tag -a vX.Y.Z -m "vX.Y.Z"

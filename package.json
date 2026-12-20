@@ -13,6 +13,7 @@
     "examples",
     "docs",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "!site/node_modules",
     "!site/.next",
