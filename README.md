@@ -601,23 +601,6 @@ npm publish --registry https://registry.npmjs.org/ --userconfig C:\Users\Lenovo\
 
 重复版本号会被 registry 拒绝；`prepublishOnly` 已挂 `npm run build`，发布前会自动再编译一次。
 
-三个坑（都踩过）：
-
-1. **必须显式带 `--registry` 和 `--userconfig`**。有些环境的 npm 默认走镜像 + 另一个 `.npmrc`，token 明明有效也一直报 `ENEEDAUTH`，很容易误判成 token 失效。
-2. **token 要能跳过 2FA**。账号开了两步验证时，普通 granular token 发布会被拒：`403 Two-factor authentication or granular access token with bypass 2fa enabled is required`。换成 Classic 的 **Automation** 类型，或 Granular 里勾上 **Bypass 2FA**，写进用户级 `.npmrc`：
-
-   ```
-   //registry.npmjs.org/:_authToken=npm_xxxxxxxx
-   ```
-3. **发布后 packument 有缓存**。`npm view <包> version` 可能还显示旧版本，别急着重发。直接查版本端点，或等一两分钟：
-
-   ```powershell
-   npm view @dao-ai/mcp-video@0.1.1 version --registry https://registry.npmjs.org/
-   npx -y --registry https://registry.npmjs.org/ @dao-ai/mcp-video --version   # 终检
-   ```
-
-重复版本号会被 registry 拒绝；`prepublishOnly` 已挂 `npm run build`，发布前会自动再编译一次。
-
 ## 目录
 
 ```
