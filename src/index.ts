@@ -26,6 +26,7 @@ import {
 } from "./render.js";
 import { prepareSubtitleFile, subtitleFileName } from "./subtitles.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
+import { cleanOutputs, formatCleanResult, resolveCleanConfig } from "./cleanup.js";
 import { resolveBaseUrl, resolveOutputDir, resolveWorkDir, slugify } from "./env.js";
 
 // 版本号只留一份：从 package.json 读，避免常量与发包版本不同步。
@@ -1381,6 +1382,43 @@ server.registerTool(
 );
 
 server.registerTool(
+  "clean_renders",
+  {
+    title: "清理成片目录",
+    description:
+      "按「配额 + 保留天数」清理输出目录里的旧成片，顺带收掉崩溃残留的帧/分段临时目录。两道保险：最新的若干文件永不动、不是本服务命名的文件永不动（用户自己放进来的东西不会被删）。建议先用 dryRun=true 看清单再真删。",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      dryRun: z.boolean().optional().describe("默认 false。true 只列清单不删文件"),
+      quotaGb: z.number().min(0).max(500).optional().describe("配额（GB），0 表示不限；默认取环境变量或 5"),
+      keepDays: z.number().min(0).max(3650).optional().describe("多少天内不动，默认 7"),
+      keepLatest: z.number().int().min(1).max(500).optional().describe("保底保留最新几个，默认 10"),
+    },
+  },
+  async (args) => {
+    const config = resolveCleanConfig({
+      ...(args.quotaGb !== undefined ? { quotaBytes: Math.round(args.quotaGb * 1024 ** 3) } : {}),
+      ...(args.keepDays !== undefined ? { keepDays: args.keepDays } : {}),
+      ...(args.keepLatest !== undefined ? { keepLatest: args.keepLatest } : {}),
+    });
+    try {
+      const result = await cleanOutputs(config, { dryRun: args.dryRun ?? false });
+      return {
+        content: [{ type: "text", text: formatCleanResult(result) }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return toolError(`❌ 清理失败：${errorMessage(err)}`);
+    }
+  },
+);
+
+server.registerTool(
   "doctor",
   {
     title: "环境自检",
@@ -1791,6 +1829,31 @@ server.registerPrompt(
 
 async function main() {
   const sub = process.argv[2];
+  if (sub === "clean") {
+    const argv = process.argv.slice(3);
+    const flag = (name: string) => {
+      const i = argv.indexOf(`--${name}`);
+      return i === -1 ? undefined : argv[i + 1];
+    };
+    const numFlag = (name: string) => {
+      const v = flag(name);
+      const n = Number(v);
+      return v !== undefined && Number.isFinite(n) ? n : undefined;
+    };
+    const quotaGb = numFlag("quota-gb");
+    const keepDays = numFlag("days");
+    const keepLatest = numFlag("keep-latest");
+    const config = resolveCleanConfig({
+      ...(quotaGb !== undefined ? { quotaBytes: Math.round(quotaGb * 1024 ** 3) } : {}),
+      ...(keepDays !== undefined ? { keepDays } : {}),
+      ...(keepLatest !== undefined ? { keepLatest } : {}),
+    });
+    const result = await cleanOutputs(config, { dryRun: argv.includes("--dry-run") });
+    if (argv.includes("--json")) console.log(JSON.stringify(result, null, 2));
+    else console.log(formatCleanResult(result));
+    process.exitCode = 0;
+    return;
+  }
   if (sub === "doctor") {
     const json = process.argv.includes("--json");
     const report = await runDoctor(VERSION);
@@ -1819,14 +1882,21 @@ async function main() {
         "  node dist/index.js poster --video renders/demo.mp4 --at 3 --format jpg --name cover",
         "  node dist/index.js doctor             （环境自检：ffmpeg / 浏览器 / 目录 / 页面服务）",
         "  node dist/index.js doctor --json      （机器可读，供脚本判退出码）",
+        "  node dist/index.js clean --dry-run    （清理配额演练：先看会删什么）",
+        "  node dist/index.js clean              （按 配额/保留天数 真删，保底留最新 10 个）",
         "",
         "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --keep-frames",
         "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",
+        "命令行的 clean 参数：--dry-run --quota-gb --days --keep-latest --json",
         "",
         "环境变量：",
         "  VIDEO_MCP_BASE_URL    Next.js 服务地址，默认 http://localhost:3000",
         "  VIDEO_MCP_OUTPUT_DIR  成片输出目录，默认 ./renders",
         "  VIDEO_MCP_WORK_DIR    临时帧目录，默认 系统临时目录/mcp-video",
+        "  VIDEO_MCP_OUTPUT_QUOTA_GB  成片目录配额，默认 5（0 = 不限）",
+        "  VIDEO_MCP_OUTPUT_KEEP_DAYS 多少天的成片不动，默认 7",
+        "  VIDEO_MCP_KEEP_LATEST      保底保留最新几个成片，默认 10",
+        "  VIDEO_MCP_MAX_CONCURRENCY  同时渲染上限，默认 1",
         "  CHROME_PATH           浏览器可执行文件，默认自动探测 Chrome/Edge",
         "  FFMPEG_PATH           ffmpeg 路径，默认走 PATH",
       ].join("\n") + "\n",
@@ -1835,6 +1905,19 @@ async function main() {
   }
 
   await pruneJobRecords();
+  // 启动时顺手清一次：只按保留天数与配额删旧成片，正在跑的新文件不会碰到
+  try {
+    const cleaned = await cleanOutputs(resolveCleanConfig());
+    if (cleaned.deleted.length > 0 || cleaned.removedWorkDirs.length > 0) {
+      console.error(
+        `[mcp-video] 启动清理：删 ${cleaned.deleted.length} 个旧成片（${(
+          cleaned.deletedBytes / 1024 ** 2
+        ).toFixed(1)} MB），清 ${cleaned.removedWorkDirs.length} 个残留临时目录`,
+      );
+    }
+  } catch (err) {
+    console.error(`[mcp-video] 启动清理跳过：${errorMessage(err)}`);
+  }
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error(`[mcp-video] v${VERSION} 已就绪（stdio）`);

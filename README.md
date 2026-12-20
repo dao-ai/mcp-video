@@ -85,6 +85,7 @@ MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能�
 | `get_render` | 按 `jobId` 查进度 / 取成片 |
 | `cancel_render` | 取消排队中或正在跑的渲染，清理中间产物 |
 | `doctor` | 环境自检：ffmpeg 滤镜/编码器、浏览器、目录可写与空间、页面服务 |
+| `clean_renders` | 按配额/保留天数清旧成片与残留临时目录（可 dryRun 预演） |
 | `list_renders` | 列出输出目录里的成片与静帧 |
 
 ### 提示词模板（客户端里打 `/` 就有）
@@ -334,8 +335,36 @@ OpenClaw 接入（Windows 与 WSL 两套）：[docs/mcp-usage.md](docs/mcp-usage
 | `VIDEO_MCP_OUTPUT_DIR` | `./renders` | 成片输出目录 |
 | `VIDEO_MCP_WORK_DIR` | 系统临时目录 | 帧序列临时目录 |
 | `VIDEO_MCP_MAX_CONCURRENCY` | `1` | 同时渲染的任务数上限，超出的排队 |
+| `VIDEO_MCP_OUTPUT_QUOTA_GB` | `5` | 成片目录配额，0 表示不限 |
+| `VIDEO_MCP_OUTPUT_KEEP_DAYS` | `7` | 多少天内的成片一律不动 |
+| `VIDEO_MCP_KEEP_LATEST` | `10` | 无论多老，最新这么多个成片必须留着 |
 | `CHROME_PATH` | 自动探测 Chrome/Edge | 浏览器可执行文件 |
 | `FFMPEG_PATH` | `ffmpeg` | ffmpeg 可执行文件 |
+
+## 成片目录清理与配额
+
+`renders/` 只增不减会吃满盘。清理逻辑按两刀走，顺序固定：
+
+1. **超期**：`mtime` 超过 `VIDEO_MCP_OUTPUT_KEEP_DAYS`（默认 7 天）的删掉
+2. **超配额**：整个目录超过 `VIDEO_MCP_OUTPUT_QUOTA_GB`（默认 5 GB）时，从最老的开始删到配额以下
+
+两道保险，避免误删：
+
+- **最新的 `VIDEO_MCP_KEEP_LATEST`（默认 10）个永不动**，哪怕它很老
+- **不是本服务命名的文件永不动**。本服务产物都带 13 位毫秒时间戳（`demo-1797731579698.mp4`、`cover-3s-1797731579698.png`），不符合这个模式的文件（你自己拖进来的 `我的剪辑.mp4`、`notes.txt`）只会被计数，不会被删
+
+```powershell
+node dist/index.js clean --dry-run     # 先看会删什么
+node dist/index.js clean               # 真删
+node dist/index.js clean --quota-gb 20 --days 30 --keep-latest 20
+node dist/index.js clean --json        # 给脚本用
+```
+
+MCP 客户端里是 `clean_renders`，建议先 `{"dryRun": true}`。
+
+另外：服务**启动时会自动清一次**（同样策略），所以长期跑着不会越积越多；同时会顺手收掉崩溃残留的帧/分段临时目录（`frames-*`、`subs-*`、`sb*`、`cli-*`，同样按保留天数判断，正在跑的目录是新的，碰不到）。`jobs/` 目录不在清理范围内，它有自己的 14 天记录清理。
+
+实测（造 30 个 1 MB 假产物 + 3 个用户文件 + 1 个 20 天前的残留目录）：`--dry-run` 列 20 个待删、磁盘一个没动；真删后剩 10 个本服务产物 + 3 个用户文件，残留目录清掉、`jobs` 保住；把配额压到 3 MB 后按「超出配额」再删 7 个，落到 3.0 MB。
 
 ## 实测性能（1080×1920，本机）
 
