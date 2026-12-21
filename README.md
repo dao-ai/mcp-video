@@ -455,7 +455,17 @@ node dist/index.js render --page /render/demo --duration 8 --fps 30 --size verti
 node dist/index.js still  --page /render/demo --at 1.5 --name cover     # 出静帧
 ```
 
-`--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --sizes --transparent --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --keep-frames`。`--bgm` 传一条音乐文件即可循环铺满全片，和 `--audio` 混成一条音轨（默认增益 0.25，约比人声低 12dB）。
+`--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --sizes --transparent --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --shards --frame-sync --keep-frames`。`--bgm` 传一条音乐文件即可循环铺满全片，和 `--audio` 混成一条音轨（默认增益 0.25，约比人声低 12dB）。
+
+**`--page` 只有三种合法写法**，其余一律按路由处理：
+
+| 写法 | 例子 | 说明 |
+| --- | --- | --- |
+| Next.js 路由 | `/render/demo` | 拼到 `VIDEO_MCP_BASE_URL`（默认 `http://localhost:3000`）后面 |
+| 完整 URL | `https://example.com/a.html` | 原样打开 |
+| 本地文件 | `"file:///E:/ai/mcp-video/scene.html"` | **必须 `file:///` + 绝对路径**，Windows 盘符照样写 `E:/` |
+
+最常见的坑：直接写 `./scene.html`、`test/scene.html` 或 `E:\a\scene.html`，会被当成路由拼成 `http://localhost:3000/test/scene.html`，然后**不报错地渲染出一张 404 空白页**。判断方法：成片只有几十 KB、看起来全白/全黑，先怀疑路径。不想碰文件系统就用 `--html "<div>…</div>"` 或 `render_video` 的 `html` 参数。
 
 ## 客户端配置
 
@@ -611,7 +621,7 @@ Playwright 截一帧 → JPEG Buffer → 直接写进 ffmpeg 的 stdin（image2p
 ```
 
 ```powershell
-node dist/index.js render --page ./scene.html --duration 4 --transparent --name overlay
+node dist/index.js render --page "file:///E:/ai/mcp-video/scene.html" --duration 4 --transparent --name overlay
 ```
 
 - 采集端：CDP 把页面默认背景色的 alpha 设成 0，再用 CSS 把 `html/body/#__next/main` 的背景压成 `transparent`；编码端强制 PNG 帧（JPEG 没有 alpha）。
@@ -630,7 +640,7 @@ node dist/index.js render --page ./scene.html --duration 4 --transparent --name 
 ```
 
 ```powershell
-node dist/index.js render --page ./scene.html --duration 15 --sizes vertical,square,landscape
+node dist/index.js render --page "file:///E:/ai/mcp-video/scene.html" --duration 15 --sizes vertical,square,landscape
 ```
 
 - 可选值：`vertical`(1080×1920) / `square`(1080×1080) / `landscape`(1920×1080) / `portrait`(1080×1350)，按数组顺序渲染，文件名带 `-<预设>` 后缀；`sizes` 一旦给了，`size`/`width`/`height` 就不生效。

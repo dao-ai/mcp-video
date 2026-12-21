@@ -610,7 +610,10 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
 
   const page = asString("page") ?? asString("url");
   if (!page) {
-    console.error("❌ 缺少 --page（Next.js 路由如 /render/demo，或完整 URL）");
+    console.error(
+      "❌ 缺少 --page（Next.js 路由如 /render/demo、完整 URL，或本地文件的 file:/// 绝对地址）\n" +
+        "   提示：直接写本地路径（./scene.html、E:\\a\\scene.html）会被当成路由拼到 BASE_URL 后面，渲染出 404 空白页。",
+    );
     return 2;
   }
 
@@ -967,6 +970,8 @@ const server = new McpServer(
       "2. render_still 出一帧让用户确认构图；",
       "3. render_video 出片，超时返回 jobId 时用 get_render 轮询，成片在 renders 目录，可用 list_renders 找。",
       "渲染默认单任务串行（并发上限可配），后提交的会排队；不想等了用 cancel_render 取消。",
+      "页面参数 page 的三种写法：Next.js 路由（/render/demo，会拼到 BASE_URL 上）、完整 URL（http/https）、本地文件（必须写 file:/// 绝对地址，如 file:///E:/ai/mcp-video/test/bench-scene.html）。",
+      "常见坑：直接写本地路径（E:\\a\\scene.html、./scene.html、test/scene.html）会被当成路由拼到 http://localhost:3000 后面，渲染出来的是一张 404 空白页，也不会报错——出的片大小只有几十 KB 时先怀疑这个。命令行/poster 同理，请用 --page \"file:///…\" 或直接传 html。",
       "页面需暴露 window.__seek(tMs) 并由 t 纯函数推导画面，不要用 setTimeout / Date.now / Math.random 驱动视觉。",
     ].join("\n"),
     capabilities: {
@@ -1399,7 +1404,7 @@ server.registerTool(
     description: "渲染前先确认 Next.js 服务在跑。返回目标地址、HTTP 状态和处理建议。",
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     inputSchema: {
-      page: z.string().optional().describe("要检查的路由或完整 URL，默认根路由 /"),
+      page: z.string().optional().describe("要检查的路由或完整 URL，默认根路由 /（本地文件用 file:/// 绝对地址）"),
     },
   },
   async ({ page }) => {
@@ -1452,7 +1457,9 @@ server.registerTool(
       page: z
         .string()
         .optional()
-        .describe("Next.js 路由（如 /render/demo）或完整 URL。与 html 二选一。"),
+        .describe(
+          "页面地址，三选一写法：Next.js 路由（如 /render/demo，拼到 BASE_URL）、完整 URL（http/https）、本地文件（必须 file:/// 绝对地址，如 file:///E:/ai/mcp-video/test/bench-scene.html）。直接写本地路径会被当成路由，渲染出 404 空白页。与 html 二选一。",
+        ),
       html: z
         .string()
         .optional()
@@ -2044,7 +2051,7 @@ server.registerTool(
       segments: z
         .array(
           z.object({
-            page: z.string().optional().describe("该段的路由或完整 URL，省略则用全局 page"),
+            page: z.string().optional().describe("该段的路由或完整 URL（本地文件用 file:/// 绝对地址），省略则用全局 page"),
             html: z.string().optional().describe("该段的内联 HTML，省略则用全局 html"),
             assetPath: z.string().optional().describe("本地图片或视频素材绝对路径（jpg/png/webp/gif/mp4/webm/mov/mkv）"),
             assetFit: z.enum(["cover", "contain"]).optional().describe("素材适配方式，默认 cover"),
@@ -2069,7 +2076,7 @@ server.registerTool(
         .min(1)
         .max(20)
         .describe("分镜列表，最多 20 段"),
-      page: z.string().optional().describe("全局默认页面，续切时只给这一个"),
+      page: z.string().optional().describe("全局默认页面（路由 / 完整 URL / file:/// 绝对地址），续切时只给这一个"),
       html: z.string().optional().describe("全局默认内联 HTML"),
       assetPath: z.string().optional().describe("全局默认本地图片或视频素材，分段可覆盖"),
       assetFit: z.enum(["cover", "contain"]).optional().describe("全局素材适配方式"),
@@ -3061,7 +3068,7 @@ server.registerTool(
       openWorldHint: true,
     },
     inputSchema: {
-      page: z.string().optional().describe("Next.js 路由或完整 URL"),
+      page: z.string().optional().describe("Next.js 路由或完整 URL；本地文件必须 file:/// 绝对地址"),
       html: z.string().optional().describe("内联 HTML"),
       size: z.enum(["vertical", "square", "landscape", "portrait"]).optional().describe("尺寸预设，默认 vertical"),
       width: z.number().int().min(64).max(4096).optional(),
@@ -3961,6 +3968,10 @@ async function main() {
         "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --sizes(vertical,square,landscape 逗号分隔，多比例一次出) --transparent(透明底) --transparent-format(webm/hevc；hevc 未验证会拒绝) --name --out-dir --crf --audio --volume --audio-tracks('[{\"path\":\"...\",\"atSec\":2.5,\"volume\":0.8}]') --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --shards(默认自动，给 1 强制单进程) --frame-sync(single/double，默认 single) --subtitles --subtitle-font --compliance-label(AI生成内容) --wait-selector --workers --keep-frames --dry-run --budget-bytes --budget-seconds",
         "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",
         "命令行的 clean 参数：--dry-run --quota-gb --days --keep-latest --json",
+        "",
+        "关于 --page：Next.js 路由写 /render/demo，本地文件必须写 file:/// 绝对地址，",
+        "  例：--page \"file:///E:/ai/mcp-video/test/bench-scene.html\"",
+        "  直接写本地路径（./scene.html、E:\\a\\scene.html）会被当成路由拼到 BASE_URL 后面，出的是 404 空白片。",
         "",
         "环境变量：",
         "  VIDEO_MCP_BASE_URL    Next.js 服务地址，默认 http://localhost:3000",
