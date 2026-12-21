@@ -10,6 +10,10 @@
 
 ## [0.14.0] - 2026-12-21
 
+### 新增
+
+- **`page` 写成普通本地路径会自动按文件打开**：`./scene.html`、`test/scene.html`、`E:\a\scene.html` 只要 stat 到真实文件，就转成 `file://` URL 并打一行日志（`page 是本地文件，已按文件打开：file:///…`），不再拼成 `localhost:3000/test/scene.html` 静默出一张 404 空白片。判定保守：带 http(s)/file/data 协议、无扩展名（`/render/demo` 这类路由）、目录、不存在的路径都不动，仍走原来的路由逻辑。MCP 工具与 CLI（`render` / `still`）共用。
+
 ### 变更
 
 - **默认自动分片**：不传 `shards` 时按片长、逻辑核数和空闲内存自动挑片数——片长 ≥ 8 秒、逻辑核 ≥ 4、空闲内存 ≥ 1.5 GB 取 2 片；逻辑核 ≥ 12 且片长 ≥ 30 秒取 3 片；其余情况 1 片。透明底、`keepFrames`、`workers>1` 一律不分片。显式传 `shards: 1` 即可回到单进程。命令行 `render` 用同一套规则（`--shards`）。

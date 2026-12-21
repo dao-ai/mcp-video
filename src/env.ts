@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { pathToFileURL } from "node:url";
 
 /** Chrome / Edge 常见安装位置，按优先级探测 */
 const BROWSER_CANDIDATES = [
@@ -60,4 +61,35 @@ export function slugify(input: string): string {
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "");
   return cleaned || `video-${Date.now()}`;
+}
+
+/**
+ * 判断 `page` 是不是「磁盘上真实存在的本地文件」，是就返回它的 file:// URL。
+ *
+ * 起因：`page` 只有「路由 / 完整 URL / file:// 本地文件」三种合法写法，写 `./a.html`
+ * 或 `E:\a\a.html` 会被当成路由拼到 BASE_URL 后面，静默渲染出一张 404 空白页。
+ * 与其靠文档教人记住，不如在这里兜一层：能落到真实文件就直接当文件打开。
+ *
+ * 判定保守，避免把正常路由误当文件：
+ * - 带 http(s)/file/data 协议的排除；
+ * - 相对路径按 cwd 解析，绝对路径按原样；
+ * - 必须 stat 到**普通文件**，且文件名带扩展名（`/render/demo` 这种无扩展名的路由不会被误判）；
+ * - 目录、不存在的路径一律返回 undefined，交回原来的路由逻辑。
+ */
+export function resolveLocalPageFile(
+  page: string,
+  cwd: string = process.cwd(),
+): string | undefined {
+  if (!page) return undefined;
+  if (/^(https?|file|data|about):/i.test(page)) return undefined;
+  const base = path.basename(page);
+  if (!base.includes(".")) return undefined; // 无扩展名：多半是路由（/render/demo）
+  const absolute = path.isAbsolute(page) ? page : path.resolve(cwd, page);
+  try {
+    if (!fs.statSync(absolute).isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
+  // pathToFileURL 会正确处理盘符、空格与中文
+  return pathToFileURL(absolute).href;
 }

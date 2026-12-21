@@ -463,9 +463,9 @@ node dist/index.js still  --page /render/demo --at 1.5 --name cover     # 出静
 | --- | --- | --- |
 | Next.js 路由 | `/render/demo` | 拼到 `VIDEO_MCP_BASE_URL`（默认 `http://localhost:3000`）后面 |
 | 完整 URL | `https://example.com/a.html` | 原样打开 |
-| 本地文件 | `"file:///E:/ai/mcp-video/scene.html"` | **必须 `file:///` + 绝对路径**，Windows 盘符照样写 `E:/` |
+| 本地文件 | `"file:///E:/ai/mcp-video/scene.html"` | 推荐写法：`file:///` + 绝对路径，Windows 盘符照样写 `E:/` |
 
-最常见的坑：直接写 `./scene.html`、`test/scene.html` 或 `E:\a\scene.html`，会被当成路由拼成 `http://localhost:3000/test/scene.html`，然后**不报错地渲染出一张 404 空白页**。判断方法：成片只有几十 KB、看起来全白/全黑，先怀疑路径。不想碰文件系统就用 `--html "<div>…</div>"` 或 `render_video` 的 `html` 参数。
+写成本地路径（`./scene.html`、`test/scene.html`、`E:\a\scene.html`）时会先试着按文件打开：能 stat 到真实文件就自动转成 `file://` 并打一行日志（`--page 是本地文件，已按文件打开：file:///…`）；落不到文件才当成路由拼到 `http://localhost:3000` 后面，那时会**不报错地渲染出一张 404 空白页**。判断方法：成片只有几十 KB、看起来全白/全黑，先怀疑路径。不想碰文件系统就用 `--html "<div>…</div>"` 或 `render_video` 的 `html` 参数。
 
 ## 客户端配置
 

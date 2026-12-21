@@ -127,7 +127,7 @@
 | --- | --- | --- |
 | `连不上 http://localhost:3000` | Next.js 没起 | 在站点目录 `npm run dev` |
 | `HTTP 404` | 路由不存在 | 确认 `src/app/render/<场景>/page.tsx` 拼出的路径 |
-| 成片全白/全黑、只有几十 KB，也不报错 | `page` 写了本地路径（`./a.html`、`E:\a\a.html`），被当成路由拼成 `localhost:3000/a.html` | 本地文件必须 `file:///` 绝对地址（`file:///E:/ai/mcp-video/a.html`）；或直接用 `html` 参数传内联 HTML |
+| 成片全白/全黑、只有几十 KB，也不报错 | `page` 写了本地路径，但没落到真实文件，被当成路由拼成 `localhost:3000/a.html` | 本地文件写 `file:///` 绝对地址（`file:///E:/ai/mcp-video/a.html`）；能 stat 到的本地路径会自动转换并打日志，转换没出现就说明路径写错了 |
 | 画面不动的重复帧 | 动画没挂到 `__seek` 或 CSS 时间轴 | 页面里补 `window.__seek`，别用 `setTimeout` |
 | 客户端超时但服务还在跑 | 片子太长 | 用 `get_render` 取 `jobId` 结果，或拆成 `render_storyboard` |
 | 拼接后时长不对 | 音轨采样率不一致 | 服务已强制 48k；自己拼段时别混 44.1k |

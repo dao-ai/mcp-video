@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { slugify } from "../src/env.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { resolveLocalPageFile, slugify } from "../src/env.js";
 import {
   isCancelled,
   CancelledError,
@@ -109,6 +113,33 @@ describe("跨平台环境修复指南", () => {
     const guide = getSetupGuide("linux");
     assert.ok(guide.browser.some((line) => line.includes("apt")));
     assert.ok(guide.ffmpeg[0].includes("apt"));
+  });
+});
+
+describe("本地页面文件兜底（page 写成路径时自动转 file://）", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-video-page-"));
+  const htmlPath = path.join(dir, "scene.html");
+  fs.writeFileSync(htmlPath, "<html><body>x</body></html>", "utf8");
+
+  it("真实存在的相对路径按 cwd 解析成 file:// URL", () => {
+    const url = resolveLocalPageFile(path.basename(htmlPath), dir);
+    assert.ok(url);
+    assert.ok(url.startsWith("file://"));
+    assert.ok(url.includes("scene.html"));
+  });
+
+  it("绝对路径同样转成 file:// URL", () => {
+    const url = resolveLocalPageFile(htmlPath, dir);
+    assert.equal(url, pathToFileURL(htmlPath).href);
+  });
+
+  it("路由、URL、目录、不存在的路径都交回原来的路由逻辑", () => {
+    assert.equal(resolveLocalPageFile("/render/demo", dir), undefined); // 无扩展名
+    assert.equal(resolveLocalPageFile("https://example.com/a.html", dir), undefined);
+    assert.equal(resolveLocalPageFile("file:///C:/a.html", dir), undefined); // 已是 file URL
+    assert.equal(resolveLocalPageFile(dir, dir), undefined); // 目录
+    assert.equal(resolveLocalPageFile("./not-exists.html", dir), undefined);
+    assert.equal(resolveLocalPageFile("render", dir), undefined); // 光秃秃的词
   });
 });
 

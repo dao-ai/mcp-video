@@ -70,7 +70,7 @@ import { importAsset, resolveMediaAsset, type MediaAssetFit } from "./media.js";
 import { prepareSubtitleFile, subtitleFileName } from "./subtitles.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
 import { cleanOutputs, formatCleanResult, resolveCleanConfig } from "./cleanup.js";
-import { resolveBaseUrl, resolveOutputDir, resolveWorkDir, slugify } from "./env.js";
+import { resolveBaseUrl, resolveLocalPageFile, resolveOutputDir, resolveWorkDir, slugify } from "./env.js";
 import { recoverStatusAfterRestart } from "./recovery.js";
 import { DiskTaskStore } from "./task-store.js";
 import { spawn } from "node:child_process";
@@ -133,6 +133,16 @@ async function resolveTarget(args: {
   }
   if (/^https?:\/\//i.test(args.page) || args.page.startsWith("file:")) {
     return { url: args.page };
+  }
+  // 兜底：写成本地文件路径（./a.html、E:\a\a.html）时直接按文件打开，
+  // 别拼成 http://localhost:3000/... 渲染出一张 404 空白页还不报错。
+  const localFile = resolveLocalPageFile(args.page);
+  if (localFile) {
+    console.error(
+      `[mcp-video] page 是本地文件，已按文件打开：${localFile}\n` +
+        `  （下次可以直接写 file:/// 绝对地址，例如 "${localFile}"）`,
+    );
+    return { url: localFile };
   }
   const base = resolveBaseUrl();
   return { url: `${base}${args.page.startsWith("/") ? args.page : `/${args.page}`}` };
@@ -631,9 +641,19 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
   await fs.mkdir(outputDir, { recursive: true });
 
   const base = resolveBaseUrl();
+  // 与 MCP 工具同一条兜底：写成本地文件路径就直接按文件打开，别拼成路由出 404 空白页
+  const cliLocalFile = /^https?:\/\//i.test(page) || page.startsWith("file:")
+    ? undefined
+    : resolveLocalPageFile(page);
+  if (cliLocalFile) {
+    console.error(
+      `[mcp-video] --page 是本地文件，已按文件打开：${cliLocalFile}\n` +
+        `  （下次可以直接写 file:/// 绝对地址）`,
+    );
+  }
   const url = /^https?:\/\//i.test(page) || page.startsWith("file:")
     ? page
-    : `${base}${page.startsWith("/") ? page : `/${page}`}`;
+    : (cliLocalFile ?? `${base}${page.startsWith("/") ? page : `/${page}`}`);
 
   if (command === "still") {
     const target = path.join(outputDir, `${slugify(name)}-${Date.now()}.png`);
@@ -971,7 +991,7 @@ const server = new McpServer(
       "3. render_video 出片，超时返回 jobId 时用 get_render 轮询，成片在 renders 目录，可用 list_renders 找。",
       "渲染默认单任务串行（并发上限可配），后提交的会排队；不想等了用 cancel_render 取消。",
       "页面参数 page 的三种写法：Next.js 路由（/render/demo，会拼到 BASE_URL 上）、完整 URL（http/https）、本地文件（必须写 file:/// 绝对地址，如 file:///E:/ai/mcp-video/test/bench-scene.html）。",
-      "常见坑：直接写本地路径（E:\\a\\scene.html、./scene.html、test/scene.html）会被当成路由拼到 http://localhost:3000 后面，渲染出来的是一张 404 空白页，也不会报错——出的片大小只有几十 KB 时先怀疑这个。命令行/poster 同理，请用 --page \"file:///…\" 或直接传 html。",
+      "写本地文件路径（./scene.html、test/scene.html、E:\\a\\scene.html）会自动按文件打开，并打一行日志告诉你转成了哪个 file:// 地址；只有落不到真实文件时才会被当成路由拼到 BASE_URL 后面，那时会静默出 404 空白片——成片只有几十 KB、画面全空时先怀疑路径。稳一点就直接写 file:/// 绝对地址，或用 html 传内联 HTML。",
       "页面需暴露 window.__seek(tMs) 并由 t 纯函数推导画面，不要用 setTimeout / Date.now / Math.random 驱动视觉。",
     ].join("\n"),
     capabilities: {
@@ -1458,7 +1478,7 @@ server.registerTool(
         .string()
         .optional()
         .describe(
-          "页面地址，三选一写法：Next.js 路由（如 /render/demo，拼到 BASE_URL）、完整 URL（http/https）、本地文件（必须 file:/// 绝对地址，如 file:///E:/ai/mcp-video/test/bench-scene.html）。直接写本地路径会被当成路由，渲染出 404 空白页。与 html 二选一。",
+          "页面地址，三选一写法：Next.js 路由（如 /render/demo，拼到 BASE_URL）、完整 URL（http/https）、本地文件（建议 file:/// 绝对地址，如 file:///E:/ai/mcp-video/test/bench-scene.html；写 ./a.html 或 E:/a/a.html 也能落到真实文件时自动按文件打开）。都落不到时会当成路由，渲染出 404 空白页。与 html 二选一。",
         ),
       html: z
         .string()
