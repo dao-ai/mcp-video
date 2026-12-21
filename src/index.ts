@@ -29,9 +29,11 @@ import {
   isCancelled,
   CancelledError,
   muxAudio,
+  planAutoShards,
   planShards,
   planSizeTargets,
   resolveViewport,
+  resolveFrameSync,
   SIZE_PRESETS,
   probePageDuration,
   probeMediaDuration,
@@ -746,12 +748,23 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
   const startedAt = Date.now();
 
   const subtitlesArg = asString("subtitles");
-
+  const cliFrameSync = resolveFrameSync(asString("frame-sync"));
+  const cliWorkers = Math.round(asNumber("workers") ?? 1);
+  const cliKeepFrames = Boolean(flags["keep-frames"]);
+  // 边采边编：单页面且不需要留帧时，帧直接进 ffmpeg stdin（与 MCP 工具同一条路）
+  const cliPipeline = cliWorkers <= 1 && !cliKeepFrames;
   // 每片至少 60 帧才值回浏览器启动开销；透明底走 alpha 链，不分片
+  const cliAutoShards = planAutoShards({
+    totalFrames: Math.round(durationSec * fps),
+    logicalCpus: os.cpus().length || 1,
+    freeMemBytes: os.freemem(),
+    transparent,
+    pipeline: cliPipeline,
+  });
   const shardCount = transparent
     ? 1
     : Math.min(
-        Math.round(asNumber("shards") ?? 1),
+        Math.round(asNumber("shards") ?? cliAutoShards),
         Math.max(1, Math.floor(Math.round(durationSec * fps) / 60)),
       );
 
@@ -820,23 +833,44 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
           })
         : undefined;
 
+      const cliEncode = {
+        crf: asNumber("crf"),
+        transparent,
+        audioPath: cliAudio.audioPath,
+        audioVolume: cliAudio.audioVolume,
+        bgmPath: cliAudio.bgmPath,
+        bgmVolume: cliAudio.bgmVolume,
+        audioFadeIn: cliAudio.fadeIn,
+        audioFadeOut: cliAudio.fadeOut,
+        tracks: cliTracks,
+        bgmDuck: cliAudio.bgmDuck,
+        loudnorm: cliAudio.loudnorm,
+        audioDurationSec: durationSec,
+        complianceLabel: asString("compliance-label"),
+        subtitleFile: sizeSubtitle,
+      };
+      const cliCapture = {
+        url,
+        width: w,
+        height: h,
+        durationSec,
+        fps,
+        framesDir: framesDirForSize,
+        waitSelector,
+        workers: cliWorkers,
+        transparent,
+        frameSync: cliFrameSync,
+        onProgress: cliProgress,
+      };
+
       let result: { frames: number; ext: "jpg" | "png" };
-      if (shardCount > 1 && !flags["keep-frames"]) {
+      // 已经由渲染阶段直接产出成片的分支（分片 / 边采边编）不需要再单独编码一次
+      let encoded = false;
+      if (shardCount > 1 && !cliKeepFrames) {
         // 分片并行：每片一个浏览器 + 一个 ffmpeg 管道，最后无损拼接再混音
         result = await renderSharded({
           plan: planShards(Math.round(durationSec * fps), shardCount),
-          capture: {
-            url,
-            width: w,
-            height: h,
-            durationSec,
-            fps,
-            framesDir: framesDirForSize,
-            waitSelector,
-            workers: 1,
-            transparent,
-            onProgress: cliProgress,
-          },
+          capture: { ...cliCapture, workers: 1 },
           outputPath: outPath,
           shardDir: `${shardDir}${suffix}`,
           crf: asNumber("crf"),
@@ -847,46 +881,27 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
             : undefined,
           audio: cliAudio,
         });
+        encoded = true;
+      } else if (cliPipeline) {
+        // 边采边编：和 MCP 工具同一条路，帧不落盘直接进 ffmpeg
+        result = await captureAndEncode({ ...cliCapture, ...cliEncode, outputPath: outPath });
+        encoded = true;
       } else {
-        result = await captureFrames({
-          url,
-          width: w,
-          height: h,
-          durationSec,
-          fps,
-          framesDir: framesDirForSize,
-          waitSelector,
-          workers: Math.round(asNumber("workers") ?? 1),
-          transparent,
-          onProgress: cliProgress,
-        }).catch(async (err) => {
-          if (!flags["keep-frames"]) {
+        result = await captureFrames(cliCapture).catch(async (err) => {
+          if (!cliKeepFrames) {
             await fs.rm(framesDirForSize, { recursive: true, force: true }).catch(() => undefined);
           }
           throw err;
         });
       }
 
-      if (shardCount <= 1 || flags["keep-frames"]) {
+      if (!encoded) {
         await encodeFrames({
           framesDir: framesDirForSize,
           ext: result.ext,
           fps,
           outputPath: outPath,
-          crf: asNumber("crf"),
-          transparent,
-          audioPath: cliAudio.audioPath,
-          audioVolume: cliAudio.audioVolume,
-          bgmPath: cliAudio.bgmPath,
-          bgmVolume: cliAudio.bgmVolume,
-          audioFadeIn: cliAudio.fadeIn,
-          audioFadeOut: cliAudio.fadeOut,
-          tracks: cliTracks,
-          bgmDuck: cliAudio.bgmDuck,
-          loudnorm: cliAudio.loudnorm,
-          audioDurationSec: durationSec,
-          complianceLabel: asString("compliance-label"),
-          subtitleFile: sizeSubtitle,
+          ...cliEncode,
         });
       }
 
@@ -1550,7 +1565,13 @@ server.registerTool(
         .max(4)
         .optional()
         .describe(
-          "分片进程数，默认 1。每片各起一个浏览器 + 一个 ffmpeg，出的分段无损拼接（实测 1080×1920 15 秒片 -25%）。4 片在 8 核机上反而变慢，超长片建议 3",
+          "分片进程数。默认自动：片长 ≥8 秒、逻辑核 ≥4、内存充足时取 2（更长的片在大核机上取 3），其余情况 1；给 1 可强制单进程。每片各起一个浏览器 + 一个 ffmpeg，出的分段无损拼接",
+        ),
+      frameSync: z
+        .enum(["single", "double"])
+        .optional()
+        .describe(
+          "每帧定位后等几帧 rAF 再截图，默认 single（1 帧，实测与 2 帧画面逐帧一致且更快）；页面在 rAF 里还做异步更新、出片停在旧画面时改 double",
         ),
       keepFrames: z.boolean().optional().describe("是否保留中间帧，默认 false"),
       dryRun: z.boolean().optional().describe("只估算帧数、磁盘占用和耗时，不创建任务或渲染"),
@@ -1756,8 +1777,17 @@ async function renderVideoCore(
         // 分片并行：把帧切成 N 段连续区间，每段各起一个浏览器 + 一个 ffmpeg 管道，最后无损拼接。
         // 每片至少 60 帧（2 秒）才值得多起一个浏览器：短片的浏览器启动开销比省下的时间还多。
         const framesTotal = Math.round(durationSec * fps);
+        // 自动分片：默认按机器与片长挑（本机实测 8 秒片 −16%、15 秒片 −24%），
+        // 显式给 shards 就以用户为准，给 1 即关闭。
+        const autoShards = planAutoShards({
+          totalFrames: framesTotal,
+          logicalCpus: os.cpus().length || 1,
+          freeMemBytes: os.freemem(),
+          transparent: args.transparent,
+          pipeline: usePipeline,
+        });
         // 透明底走 VP9 alpha，分片拼接会打断 alpha 链，固定单进程
-        const requestedShards = args.transparent ? 1 : (args.shards ?? 1);
+        const requestedShards = args.transparent ? 1 : (args.shards ?? autoShards);
         const shardPlan = usePipeline
           ? planShards(
               framesTotal,
@@ -1797,6 +1827,7 @@ async function renderVideoCore(
             startOffsetSec: args.startOffsetSec,
             workers: args.workers ?? 1,
             transparent: args.transparent,
+            frameSync: args.frameSync,
             signal: controller.signal,
             onProgress: (done, _total) => {
               job.progress = {
@@ -2094,6 +2125,10 @@ server.registerTool(
       subtitlesPath: z.string().optional().describe("整片字幕文件绝对路径（.srt/.vtt/.ass）"),
       subtitleFont: z.string().optional().describe("字幕字体名，默认按系统挑中文字体"),
       workers: z.number().int().min(1).max(4).optional().describe("每段并行采集页面数，默认 1"),
+      frameSync: z
+        .enum(["single", "double"])
+        .optional()
+        .describe("每帧定位后等几帧 rAF 再截图，默认 single（更快，画面与 double 逐帧一致）"),
       transition: z
         .enum(["none", ...TRANSITION_TYPES])
         .optional()
@@ -2305,6 +2340,7 @@ server.registerTool(
               hideSelectors: seg.hideSelectors,
               startOffsetSec,
               workers: args.workers ?? 1,
+              frameSync: args.frameSync,
               signal: controller.signal,
               onProgress: (done: number, _total: number) => {
                 const before = segs
@@ -3922,7 +3958,7 @@ async function main() {
         "  node dist/index.js clean --dry-run    （清理配额演练：先看会删什么）",
         "  node dist/index.js clean              （按 配额/保留天数 真删，保底留最新 10 个）",
         "",
-        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --sizes(vertical,square,landscape 逗号分隔，多比例一次出) --transparent(透明底) --transparent-format(webm/hevc；hevc 未验证会拒绝) --name --out-dir --crf --audio --volume --audio-tracks('[{\"path\":\"...\",\"atSec\":2.5,\"volume\":0.8}]') --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --shards --subtitles --subtitle-font --compliance-label(AI生成内容) --wait-selector --workers --keep-frames --dry-run --budget-bytes --budget-seconds",
+        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --sizes(vertical,square,landscape 逗号分隔，多比例一次出) --transparent(透明底) --transparent-format(webm/hevc；hevc 未验证会拒绝) --name --out-dir --crf --audio --volume --audio-tracks('[{\"path\":\"...\",\"atSec\":2.5,\"volume\":0.8}]') --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --shards(默认自动，给 1 强制单进程) --frame-sync(single/double，默认 single) --subtitles --subtitle-font --compliance-label(AI生成内容) --wait-selector --workers --keep-frames --dry-run --budget-bytes --budget-seconds",
         "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",
         "命令行的 clean 参数：--dry-run --quota-gb --days --keep-latest --json",
         "",

@@ -48,6 +48,36 @@ function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new CancelledError();
 }
 
+/**
+ * 每帧定位后等几帧 rAF 再截图。
+ *
+ * `single`（默认）：定位 → 等 1 帧 rAF → 截图。CDP 的 captureScreenshot 本身会强制一次
+ * 合成，实测 1 帧已经把样式/WAAPI/React 状态全部落地，和等 2 帧逐帧哈希完全一致
+ * （内联 WAAPI 场景与 Next.js 画布页各抽 8 个时间点比对，JPEG 字节级相同），
+ * 但每帧少约 16–30 ms —— 900 帧的片就是十几秒。
+ *
+ * `double`：老行为（等 2 帧）。给那些在 rAF 里再做异步工作、1 帧还停在旧画面的页面留退路。
+ */
+export type FrameSync = "single" | "double";
+
+export function resolveFrameSync(value: string | undefined): FrameSync {
+  return value === "double" ? "double" : "single";
+}
+
+/** 把页面时钟定位到 tMs，并按 frameSync 等 1~2 帧再让调用方截图 */
+async function seekTo(page: Page, tMs: number, frameSync: FrameSync): Promise<void> {
+  const frames = frameSync === "double" ? 2 : 1;
+  await page.evaluate(
+    async ({ t, frames }) => {
+      (window as unknown as { __mcpSeek: (v: number) => void }).__mcpSeek(t);
+      for (let i = 0; i < frames; i += 1) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      }
+    },
+    { t: tMs, frames },
+  );
+}
+
 export interface CaptureOptions {
   /** 目标页面地址（http 或 file://） */
   url: string;
@@ -67,6 +97,8 @@ export interface CaptureOptions {
   waitSelector?: string;
   /** 页面加载与首帧就绪的超时时间 */
   readyTimeoutMs?: number;
+  /** 等网络安静的上限，超时不算失败（有的页面永远不 idle），默认 3 秒 */
+  idleTimeoutMs?: number;
   /** 以下选择器在开拍前隐藏（默认隐藏 Next.js 开发浮标） */
   hideSelectors?: string[];
   /** 起始时间偏移，便于从动画中段开拍 */
@@ -79,11 +111,12 @@ export interface CaptureOptions {
    * 多进程分片时每个进程抓一段连续帧，各自管道编码成分段，最后无损拼接。
    */
   frameRange?: { from: number; to: number };
-  /**
-   * 透明底：把页面默认背景改成全透明，帧一律出 PNG（JPEG 没有 alpha），
+  /** 透明底：把页面默认背景改成全透明，帧一律出 PNG（JPEG 没有 alpha），
    * 编码走 VP9 + yuva420p 的 webm，能直接叠在实拍画面上。
    */
   transparent?: boolean;
+  /** 每帧定位后等 1 帧还是 2 帧 rAF，默认 single */
+  frameSync?: FrameSync;
 }
 
 export interface CaptureResult {
@@ -208,7 +241,7 @@ async function preparePage(
   browser: Browser,
   opts: Pick<
     CaptureOptions,
-    "url" | "width" | "height" | "waitSelector" | "readyTimeoutMs" | "hideSelectors" | "transparent"
+    "url" | "width" | "height" | "waitSelector" | "readyTimeoutMs" | "idleTimeoutMs" | "hideSelectors" | "transparent"
   >,
 ): Promise<Page> {
   const page = await browser.newPage({
@@ -218,7 +251,15 @@ async function preparePage(
   });
 
   const timeout = opts.readyTimeoutMs ?? 45_000;
-  await page.goto(opts.url, { waitUntil: "networkidle", timeout });
+  // 就绪判定分两段：
+  // 1) domcontentloaded 决定「页面到底打开没有」——真打不开要立刻报错；
+  // 2) networkidle 只是「等网络安静」，很多页面有轮询/长连接/HMR 永远不会 idle，
+  //    原来直接 goto(networkidle) 会卡满 45 s 再抛错、整条渲染失败。
+  //    现在给它一个有界窗口（默认 3 s），超时就继续——字体和图片下面还会显式等。
+  await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout });
+  await page
+    .waitForLoadState("networkidle", { timeout: opts.idleTimeoutMs ?? 3_000 })
+    .catch(() => undefined);
 
   if (opts.waitSelector) {
     await page.waitForSelector(opts.waitSelector, { timeout, state: "visible" });
@@ -281,6 +322,7 @@ export async function captureFrames(opts: CaptureOptions): Promise<CaptureResult
   const format: FrameFormat = opts.transparent ? "png" : (opts.frameFormat ?? "jpeg");
   const ext = format === "jpeg" ? "jpg" : "png";
   const workerCount = Math.min(Math.max(opts.workers ?? 1, 1), 4, total);
+  const frameSync = resolveFrameSync(opts.frameSync);
 
   await fs.rm(opts.framesDir, { recursive: true, force: true });
   await fs.mkdir(opts.framesDir, { recursive: true });
@@ -300,13 +342,7 @@ export async function captureFrames(opts: CaptureOptions): Promise<CaptureResult
       for (let i = workerIndex; i < total; i += workerCount) {
         throwIfAborted(opts.signal);
         const tMs = offsetMs + Math.round((i * 1000) / opts.fps);
-        await page.evaluate(async (t: number) => {
-          (window as unknown as { __mcpSeek: (v: number) => void }).__mcpSeek(t);
-          // 等两帧，让 React 状态更新与浏览器合成都落地
-          await new Promise<void>((resolve) =>
-            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-          );
-        }, tMs);
+        await seekTo(page, tMs, frameSync);
 
         const buf = await shootFrame(cdp, format, opts.jpegQuality ?? 90);
         await fs.writeFile(
@@ -334,12 +370,7 @@ export async function captureStill(
   const browser = await launchBrowser();
   try {
     const page = await preparePage(browser, opts);
-    await page.evaluate(async (t: number) => {
-      (window as unknown as { __mcpSeek: (v: number) => void }).__mcpSeek(t);
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      );
-    }, Math.round(atSec * 1000));
+    await seekTo(page, Math.round(atSec * 1000), resolveFrameSync(opts.frameSync));
     await fs.mkdir(path.dirname(opts.outPath), { recursive: true });
     await page.screenshot({ path: opts.outPath, type: "png", animations: "allow", caret: "hide" });
     return opts.outPath;
@@ -599,6 +630,7 @@ export async function captureAndEncode(opts: PipelinedEncodeOptions): Promise<Ca
   const format: FrameFormat = opts.transparent ? "png" : (opts.frameFormat ?? "jpeg");
   const quality = opts.jpegQuality ?? 90;
   const ext = format === "jpeg" ? "jpg" : "png";
+  const frameSync = resolveFrameSync(opts.frameSync);
 
   const { args, cwd } = buildEncodeArgs(opts, [
     "-f",
@@ -655,12 +687,7 @@ export async function captureAndEncode(opts: PipelinedEncodeOptions): Promise<Ca
       if (exitCode !== undefined) break;
 
       const tMs = offsetMs + Math.round((i * 1000) / opts.fps);
-      await page.evaluate(async (t: number) => {
-        (window as unknown as { __mcpSeek: (v: number) => void }).__mcpSeek(t);
-        await new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        );
-      }, tMs);
+      await seekTo(page, tMs, frameSync);
 
       const buf = await shootFrame(cdp, format, quality);
 
@@ -757,6 +784,36 @@ export function planShards(total: number, shards: number): { from: number; to: n
     if (from < to) out.push({ from, to });
   }
   return out;
+}
+
+/**
+ * 自动分片：不给 `shards` 时按机器和片长自己挑一个不容易翻车的片数。
+ *
+ * 本机实测（i5-8350U，4 物理核 / 8 逻辑核，1080×1920 / 30 fps / 边采边编）：
+ * | 片长 | 1 片 | 2 片 | 3 片 |
+ * | 8 s  | 29.3 s | 24.6 s（−16%） | 28.4 s |
+ * | 15 s | 56.2 s | 42.7 s（−24%） | 47.5 s |
+ * 结论：这台机器 2 片是甜点，3 片开始被物理核和内存拖住（自由内存只剩 2.4 GB）。
+ * 所以自动策略保守取 2 片，只有逻辑核 ≥ 12（通常物理 ≥ 6）且片长 ≥ 30 s 才上 3 片；
+ * 分片会翻倍吃内存（每片一个浏览器 + 一个 ffmpeg），内存紧张时干脆单进程。
+ */
+export function planAutoShards(o: {
+  totalFrames: number;
+  /** os.cpus().length（Windows 上是逻辑核） */
+  logicalCpus: number;
+  /** os.freemem() 的字节数 */
+  freeMemBytes: number;
+  transparent?: boolean;
+  /** 只有边采边编（单页面、不留帧）才能分片 */
+  pipeline?: boolean;
+}): number {
+  if (o.transparent) return 1; // alpha 链不能分段拼接
+  if (!o.pipeline) return 1; // 多页面并行时不叠分片
+  if (o.logicalCpus < 4) return 1;
+  if (o.totalFrames < 240) return 1; // 8 秒以下，浏览器启动开销吃掉了收益
+  if (o.freeMemBytes < 1.5 * 1024 ** 3) return 1;
+  if (o.logicalCpus >= 12 && o.totalFrames >= 900) return 3;
+  return 2;
 }
 
 /** 给已完成的视频混入整轨音源（不重编码画面） */

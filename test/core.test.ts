@@ -4,8 +4,10 @@ import { slugify } from "../src/env.js";
 import {
   isCancelled,
   CancelledError,
+  planAutoShards,
   planShards,
   planSizeTargets,
+  resolveFrameSync,
   SIZE_PRESETS,
   TRANSITION_TYPES,
   TRANSPARENT_FORMATS,
@@ -237,6 +239,44 @@ describe("分片切分", () => {
     assert.equal(planShards(2, 4).length, 2);
     assert.equal(planShards(1000, 9).length, 4);
     assert.deepEqual(planShards(1, 4), [{ from: 0, to: 1 }]);
+  });
+});
+
+describe("自动分片策略", () => {
+  const GB = 1024 ** 3;
+  const base = { totalFrames: 450, logicalCpus: 8, freeMemBytes: 4 * GB, pipeline: true };
+
+  it("普通机器 15 秒片自动 2 片", () => {
+    assert.equal(planAutoShards(base), 2);
+  });
+
+  it("短片（不足 8 秒）不分片", () => {
+    assert.equal(planAutoShards({ ...base, totalFrames: 239 }), 1);
+    // 8 秒整（240 帧）开始分
+    assert.equal(planAutoShards({ ...base, totalFrames: 240 }), 2);
+  });
+
+  it("透明底、非边采边编、核数不足、内存紧张都不分片", () => {
+    assert.equal(planAutoShards({ ...base, transparent: true }), 1);
+    assert.equal(planAutoShards({ ...base, pipeline: false }), 1);
+    assert.equal(planAutoShards({ ...base, logicalCpus: 2 }), 1);
+    assert.equal(planAutoShards({ ...base, freeMemBytes: 1 * GB }), 1);
+  });
+
+  it("只有大核机的长片才上 3 片", () => {
+    assert.equal(planAutoShards({ ...base, logicalCpus: 16, totalFrames: 900 }), 3);
+    assert.equal(planAutoShards({ ...base, logicalCpus: 16, totalFrames: 899 }), 2);
+    assert.equal(planAutoShards({ ...base, logicalCpus: 8, totalFrames: 1200 }), 2);
+  });
+});
+
+describe("每帧同步帧数", () => {
+  it("默认 single，显式 double 才等两帧", () => {
+    assert.equal(resolveFrameSync(undefined), "single");
+    assert.equal(resolveFrameSync("double"), "double");
+    assert.equal(resolveFrameSync("single"), "single");
+    // 非法值按默认处理，不让 CLI 拼错一个词就整条渲染失败
+    assert.equal(resolveFrameSync("triple"), "single");
   });
 });
 
