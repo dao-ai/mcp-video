@@ -1,6 +1,6 @@
 {
   "name": "@dao-ai/mcp-video",
-  "version": "0.12.2",
+  "version": "0.13.0",
   "description": "MCP server that renders Next.js pages (or inline HTML) into frame-accurate MP4 videos with Playwright + ffmpeg",
   "type": "module",
   "license": "MIT",

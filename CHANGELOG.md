@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-21
+
 ### 新增
 
 - `render_video` / `render_storyboard` 支持 `idempotencyKey`；显式键或 MCP `_meta.requestId` 可让超时重试复用既有任务，参数指纹变化时拒绝误用。
@@ -26,7 +28,7 @@
 - 新增合规来源清单与画面标识：`render_video` / `render_storyboard` 支持 `compliance`，可烧录标识并生成成片 `.provenance.json`。
 - HTTP 模式新增 Host 与 Origin 白名单、CORS 预检响应和 Docker Compose 环境变量。
 - 新增 `render_video_task` MCP Tasks 异步入口，保留现有 jobId 轮询兼容路径。
-- `render_video_task` 增加取消监听：`tasks/cancel` 会关闭子渲染进程，避免取消后继续占用浏览器或 CPU。
+- `render_video_task` 增加取消监听：`tasks/cancel` 通过 AbortSignal 转接到渲染的 `AbortController`，真正关闭浏览器、终止 ffmpeg 并清理帧序列，避免取消后继续占用资源。
 - MCP Tasks 状态与结果改为磁盘持久化，重启后仍可查询、分页和取回终态结果。
 - 新增生成式素材网关适配：`generate_asset` / `get_generation` 支持可灵、即梦或自定义 provider 标签，不内置第三方密钥或假官方端点。
 - 新增 `import_generation` 闭环：可将已完成生成任务的全部成品导入受控素材目录，并为每份素材写 AI 来源 provenance。
@@ -34,6 +36,16 @@
 - `render_storyboard` 新增分镜级 `assetPath` / `assetFit`，可直接引用本地 jpg/png/webp/gif/mp4/webm/mov/mkv 素材画布。
 - `doctor` 新增跨平台结构化修复指南：Windows/macOS/Linux 分别给出浏览器、FFmpeg、ffprobe 和 Node.js 的安装命令，不自动改系统环境。
 - 新增 `render_template` 提示词模板：支持标题卡、新闻卡、倒计时、图表和名言五种结构化画布。
+
+### 修复
+
+- **安全**：素材下载改为逐跳校验重定向地址（`redirect:"manual"` + 每跳私网校验、最多 5 跳），堵住 302 跳转到 `127.0.0.1` / 云元数据地址绕过私网检查的 SSRF；生成式素材的提交与轮询同样加固。
+- **安全**：`DiskTaskStore` 任务 ID 增加 `^[A-Za-z0-9_-]+$` 校验，堵住 `../../foo` 路径穿越读写工作目录外的 JSON。
+- `render_video_task` 改为进程内调用渲染核心，移除 `spawn dist/index.js` 子进程自调用：不再依赖运行目录有编译产物；取消由事件驱动直接 abort 渲染，响应更快且真正终止。补 `idempotencyKey` 入参，避免幂等键退化为请求 ID 而跨进程误命中旧记录。
+- 幂等落盘从 fire-and-forget 改为 `await` 并在失败时记录日志，避免幂等键静默丢失导致重试重复渲染；HTTP 服务增加每 6 小时定时清理过期任务与幂等键（原仅启动时清理）。
+- 修正渲染耗时估算的分辨率比例方向：原用倒数 `1920*1080/pixels` 导致高分辩率被低估，改为按像素正比并以 1080p 为基准、乘 1.5 安全系数，非法尺寸按 1080p 兜底。
+- HTTP 预览 Range 请求 `end` 超出文件大小时改为 clamp 到末尾，不再直接返回 416，修复播放器拖到尾部失败。
+- 删除 `preview.ts` 中三元两分支相同的冗余代码。
 
 ## [0.12.2] - 2026-12-20
 
@@ -215,7 +227,8 @@
 - 项目由「机枢日报」视频流水线拆分而来，先叫 `nextjs-video-mcp`，后统一命名为 `mcp-video`；日报相关流水线已迁出到独立仓库，本仓库只保留通用渲染能力。
 - 期间踩过并修掉的坑：出片前预热页面、退出码 3 自动重试、子进程输出强制 UTF-8、BGM 前段听不见（`dynaudnorm`）、CI 与 self-hosted runner 搭建。
 
-[Unreleased]: https://github.com/dao-ai/mcp-video/compare/v0.12.2...HEAD
+[Unreleased]: https://github.com/dao-ai/mcp-video/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/dao-ai/mcp-video/compare/v0.12.2...v0.13.0
 [0.12.2]: https://github.com/dao-ai/mcp-video/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/dao-ai/mcp-video/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/dao-ai/mcp-video/compare/v0.11.0...v0.12.0
