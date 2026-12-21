@@ -4,6 +4,8 @@ import path from "node:path";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { resolveBrowserPath, resolveFfmpegPath } from "./env.js";
 import { AUDIO_OUT_LABEL, buildAudioGraph } from "./audio.js";
+import type { AudioTrackMix } from "./audio.js";
+import { complianceDrawtextFilter } from "./compliance.js";
 
 export type FrameFormat = "jpeg" | "png";
 
@@ -92,6 +94,7 @@ export interface CaptureResult {
 export interface EncodeOptions {
   framesDir: string;
   ext: "jpg" | "png";
+  complianceLabel?: string;
   fps: number;
   outputPath: string;
   crf?: number;
@@ -99,6 +102,14 @@ export interface EncodeOptions {
   audioVolume?: number;
   /** 背景音乐（循环铺满全片，与人声混成单轨） */
   bgmPath?: string;
+  /** 附加音轨，按片内绝对秒定位 */
+  tracks?: {
+    path: string;
+    atSec: number;
+    volume?: number;
+    fadeInSec?: number;
+    fadeOutSec?: number;
+  }[];
   /** 背景音乐线性增益，默认 0.12（约 -18dB） */
   bgmVolume?: number;
   /** 旁白/整轨淡入秒数，默认 0.3；0 关闭 */
@@ -188,6 +199,7 @@ async function launchBrowser(): Promise<Browser> {
       "--disable-background-timer-throttling",
       "--disable-renderer-backgrounding",
       "--disable-backgrounding-occluded-windows",
+      ...(process.env.VIDEO_MCP_CONTAINER === "1" ? ["--no-sandbox"] : []),
     ],
   });
 }
@@ -411,9 +423,11 @@ function buildEncodeArgs(
   videoInput: string[],
 ): { args: string[]; cwd?: string } {
   const args = ["-y", "-hide_banner", "-loglevel", "error", ...videoInput];
+  let nextAudioIndex = 1;
 
   if (opts.audioPath) {
     args.push("-i", opts.audioPath);
+    nextAudioIndex = 2;
   } else if (opts.silenceSec) {
     args.push(
       "-f",
@@ -423,10 +437,25 @@ function buildEncodeArgs(
       "-i",
       "anullsrc=channel_layout=stereo:sample_rate=48000",
     );
+    nextAudioIndex = 2;
   }
 
   if (opts.bgmPath) {
     args.push("-stream_loop", "-1", "-i", opts.bgmPath);
+    nextAudioIndex = opts.audioPath || opts.silenceSec ? 3 : 2;
+  }
+
+  const trackMixes: AudioTrackMix[] = [];
+  for (const track of opts.tracks ?? []) {
+    args.push("-i", track.path);
+    trackMixes.push({
+      index: nextAudioIndex,
+      atSec: track.atSec,
+      volume: track.volume,
+      fadeInSec: track.fadeInSec,
+      fadeOutSec: track.fadeOutSec,
+    });
+    nextAudioIndex += 1;
   }
 
   if (opts.transparent) {
@@ -468,6 +497,10 @@ function buildEncodeArgs(
     cwd = path.dirname(opts.subtitleFile);
     filters.push(`subtitles=${path.basename(opts.subtitleFile)}`);
   }
+  if (opts.complianceLabel) {
+    const watermark = complianceDrawtextFilter(opts.complianceLabel);
+    if (watermark) filters.push(watermark);
+  }
   args.push(filters.join(","), "-r", String(opts.fps));
   // faststart 是 mp4 的东西，写进 webm 会直接报错
   if (!opts.transparent) args.push("-movflags", "+faststart");
@@ -483,6 +516,7 @@ function buildEncodeArgs(
   const audioGraph = buildAudioGraph({
     voice: hasVoice,
     bgm: hasBgm,
+    tracks: trackMixes,
     voiceVolume: opts.audioVolume,
     bgmVolume: opts.bgmVolume,
     fadeInSec: opts.audioFadeIn,
@@ -670,6 +704,15 @@ export const SIZE_PRESETS = {
 
 export type SizePreset = keyof typeof SIZE_PRESETS;
 
+export const TRANSPARENT_FORMATS = ["webm", "hevc"] as const;
+export type TransparentFormat = (typeof TRANSPARENT_FORMATS)[number];
+
+export function resolveTransparentFormat(
+  format: TransparentFormat | undefined,
+): TransparentFormat {
+  return format ?? "webm";
+}
+
 /** 预设 / 自定义宽高 → 实际视口。自定义宽高优先级最高 */
 export function resolveViewport(
   preset: SizePreset | undefined,
@@ -720,6 +763,13 @@ export function planShards(total: number, shards: number): { from: number; to: n
 export async function muxAudio(opts: {  videoPath: string;
   audioPath?: string;
   bgmPath?: string;
+  tracks?: {
+    path: string;
+    atSec: number;
+    volume?: number;
+    fadeInSec?: number;
+    fadeOutSec?: number;
+  }[];
   bgmVolume?: number;
   duckBgm?: boolean;
   outputPath: string;
@@ -733,9 +783,36 @@ export async function muxAudio(opts: {  videoPath: string;
 }): Promise<void> {
   const hasVoice = Boolean(opts.audioPath);
   const hasBgm = Boolean(opts.bgmPath);
+  const hasTracks = (opts.tracks?.length ?? 0) > 0;
+  if (!hasVoice && !hasBgm && !hasTracks) {
+    throw new Error("muxAudio 需要 audioPath、bgmPath 或 tracks 至少一个");
+  }
+
+  const args = ["-y", "-hide_banner", "-loglevel", "error", "-i", opts.videoPath];
+  if (hasVoice) args.push("-i", opts.audioPath as string);
+  // BGM 循环铺满：分片模式的成片时长只在这里才和音频合流
+  if (hasBgm) args.push("-stream_loop", "-1", "-i", opts.bgmPath as string);
+
+  let nextAudioIndex = 1;
+  if (hasVoice) nextAudioIndex += 1;
+  if (hasBgm) nextAudioIndex += 1;
+  const trackMixes: AudioTrackMix[] = [];
+  for (const track of opts.tracks ?? []) {
+    args.push("-i", track.path);
+    trackMixes.push({
+      index: nextAudioIndex,
+      atSec: track.atSec,
+      volume: track.volume,
+      fadeInSec: track.fadeInSec,
+      fadeOutSec: track.fadeOutSec,
+    });
+    nextAudioIndex += 1;
+  }
+
   const graph = buildAudioGraph({
     voice: hasVoice,
     bgm: hasBgm,
+    tracks: trackMixes,
     voiceVolume: opts.volume,
     bgmVolume: opts.bgmVolume,
     duckBgm: opts.duckBgm,
@@ -744,11 +821,6 @@ export async function muxAudio(opts: {  videoPath: string;
     durationSec: opts.durationSec,
     loudnormLufs: opts.loudnormLufs,
   });
-  const args = ["-y", "-hide_banner", "-loglevel", "error", "-i", opts.videoPath];
-  if (hasVoice) args.push("-i", opts.audioPath as string);
-  // BGM 循环铺满：分片模式的成片时长只在这里才和音频合流
-  if (hasBgm) args.push("-stream_loop", "-1", "-i", opts.bgmPath as string);
-  if (!hasVoice && !hasBgm) throw new Error("muxAudio 需要 audioPath 或 bgmPath 至少一个");
   args.push("-map", "0:v:0", "-c:v", "copy");
   args.push("-filter_complex", graph as string, "-map", `[${AUDIO_OUT_LABEL}]`);
   args.push(

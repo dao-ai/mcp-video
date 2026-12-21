@@ -1,12 +1,23 @@
 #!/usr/bin/env node
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import * as http from "node:http";
+import type { IncomingMessage } from "node:http";
+import fsSync from "node:fs";
+import { randomUUID } from "node:crypto";
+import type { CallToolResult, GetTaskResult } from "@modelcontextprotocol/sdk/types.js";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import {
+  InMemoryTaskMessageQueue,
+} from "@modelcontextprotocol/sdk/experimental/tasks/stores/in-memory.js";
 import {
   captureFrames,
   captureAndEncode,
@@ -26,13 +37,51 @@ import {
   probeMediaDuration,
   probeVideo,
   TRANSITION_TYPES,
+  TRANSPARENT_FORMATS,
+  resolveTransparentFormat,
   type CaptureOptions,
   type SizePreset,
+  type TransparentFormat,
 } from "./render.js";
+import { idempotencyIdentity } from "./idempotency.js";
+import {
+  bearerAuthorized,
+  corsHeaders,
+  hostAllowed,
+  originAllowed,
+  parseCsvList,
+  positiveNumberEnv,
+  rateLimitAllowed,
+  type RateLimitBucket,
+} from "./http.js";
+import { estimateRender, resolveBudget } from "./estimate.js";
+import {
+  mcpAppResourceUri,
+  previewAppPage,
+  previewMimeType,
+  previewPage,
+  type PreviewAsset,
+} from "./preview.js";
+import { renderTemplateHtml, TEMPLATE_TYPES } from "./templates.js";
+import { importAsset, resolveMediaAsset, type MediaAssetFit } from "./media.js";
 import { prepareSubtitleFile, subtitleFileName } from "./subtitles.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
 import { cleanOutputs, formatCleanResult, resolveCleanConfig } from "./cleanup.js";
 import { resolveBaseUrl, resolveOutputDir, resolveWorkDir, slugify } from "./env.js";
+import { recoverStatusAfterRestart } from "./recovery.js";
+import { DiskTaskStore } from "./task-store.js";
+import { spawn } from "node:child_process";
+import { buildDouyinPublishArgs } from "./publisher.js";
+import { writeComplianceManifest } from "./compliance.js";
+import {
+  loadGenerationJob,
+  persistGenerationJob,
+  pollGeneration,
+  generationJobsDir,
+  submitGeneration,
+  type GenerationJob,
+  type GenerationProviderConfig,
+} from "./generator.js";
 
 // 版本号只留一份：从 package.json 读，避免常量与发包版本不同步。
 // dist/index.js 在 dist/ 下，../package.json 就是包根，发布后同样成立。
@@ -45,7 +94,15 @@ interface ResolvedTarget {
 }
 
 /** 把「Next.js 路由 / 绝对 URL / 内联 HTML」统一解析成可访问的地址 */
-async function resolveTarget(args: { page?: string; html?: string }): Promise<ResolvedTarget> {
+async function resolveTarget(args: {
+  page?: string;
+  html?: string;
+  assetPath?: string;
+  assetFit?: MediaAssetFit;
+}): Promise<ResolvedTarget> {
+  if ([args.html, args.page, args.assetPath].filter(Boolean).length > 1) {
+    throw new Error("page、html 和 assetPath 只能三选一。");
+  }
   if (args.html && args.page) {
     throw new Error("page 和 html 只能二选一。");
   }
@@ -53,6 +110,16 @@ async function resolveTarget(args: { page?: string; html?: string }): Promise<Re
     const workDir = resolveWorkDir();
     const file = path.join(workDir, `inline-${Date.now()}.html`);
     await fs.writeFile(file, args.html, "utf8");
+    return {
+      url: pathToFileURL(file).href,
+      cleanup: () => fs.rm(file, { force: true }),
+    };
+  }
+  if (args.assetPath) {
+    const media = await resolveMediaAsset(args.assetPath, args.assetFit);
+    const workDir = resolveWorkDir();
+    const file = path.join(workDir, `asset-${Date.now()}.html`);
+    await fs.writeFile(file, media.html, "utf8");
     return {
       url: pathToFileURL(file).href,
       cleanup: () => fs.rm(file, { force: true }),
@@ -92,11 +159,15 @@ function errorMessage(err: unknown): string {
 
 /* ------------------------------ 渲染任务队列 ------------------------------ */
 
-type JobStatus = "queued" | "running" | "done" | "cancelled" | "error";
+type JobStatus = "queued" | "running" | "done" | "cancelled" | "error" | "interrupted";
 
 interface RenderJob {
   id: string;
   status: JobStatus;
+  workDir?: string;
+  tool?: "render_video" | "render_storyboard";
+  /** 原始 MCP 参数；用于资产版本复刻与审计 */
+  params?: Record<string, unknown>;
   url: string;
   outputPath: string;
   /** 多比例一次出时的全部成片（顺序与 sizes 一致）；单份时留空 */
@@ -115,6 +186,37 @@ interface RenderJob {
 
 const jobs = new Map<string, RenderJob>();
 const JOB_KEEP = 50;
+
+function idempotencyDir(): string {
+  return path.join(resolveWorkDir(), "idempotency");
+}
+
+async function persistIdempotency(identity: { hash: string; fingerprint: string }, jobId: string): Promise<void> {
+  try {
+    await fs.mkdir(idempotencyDir(), { recursive: true });
+    await fs.writeFile(
+      path.join(idempotencyDir(), `${identity.hash}.json`),
+      JSON.stringify({ hash: identity.hash, fingerprint: identity.fingerprint, jobId }, null, 2),
+      "utf8",
+    );
+  } catch {
+    /* 键落盘失败不应阻断首次渲染 */
+  }
+}
+
+async function findIdempotentJob(
+  identity: { hash: string; fingerprint: string },
+): Promise<RenderJob | { fingerprintMismatch: true } | undefined> {
+  try {
+    const raw = await fs.readFile(path.join(idempotencyDir(), `${identity.hash}.json`), "utf8");
+    const data = JSON.parse(raw) as { hash?: string; fingerprint?: string; jobId?: string };
+    if (data.hash !== identity.hash || data.jobId === undefined) return undefined;
+    if (data.fingerprint !== identity.fingerprint) return { fingerprintMismatch: true };
+    return jobs.get(data.jobId) ?? (await loadJobFromDisk(data.jobId));
+  } catch {
+    return undefined;
+  }
+}
 
 /* 并发上限：逐帧截图与编码都是整机 CPU，同时跑两个只会互相拖慢。
    默认 1，可用 VIDEO_MCP_MAX_CONCURRENCY 调大。 */
@@ -175,6 +277,7 @@ function jobSummary(job: RenderJob): string {
     done: "🎬 已完成",
     cancelled: "🚫 已取消",
     error: "❌ 失败",
+    interrupted: "⚠️ 服务中断",
   }[job.status];
   const lines = [
     `${head}：${path.basename(job.outputPath)}（任务 ${job.id}）`,
@@ -196,6 +299,9 @@ function jobSummary(job: RenderJob): string {
   }
   if (job.status === "cancelled") lines.push(job.error ?? "已按请求取消，中间产物已清理。");
   if (job.status === "error") lines.push(job.error ?? "未知错误");
+  if (job.status === "interrupted") {
+    lines.push(job.error ?? "任务在服务重启后中断，可用 resume_render恢复。");
+  }
   return lines.join("\n");
 }
 
@@ -215,6 +321,13 @@ async function renderSharded(o: {
   audio: {
     audioPath?: string;
     audioVolume?: number;
+    tracks?: {
+      path: string;
+      atSec: number;
+      volume?: number;
+      fadeInSec?: number;
+      fadeOutSec?: number;
+    }[];
     bgmPath?: string;
     bgmVolume?: number;
     bgmDuck?: boolean;
@@ -223,6 +336,7 @@ async function renderSharded(o: {
     loudnorm?: number | false;
   };
   transparent?: boolean;
+  complianceLabel?: string;
   signal?: AbortSignal;
 }): Promise<{ frames: number; ext: "jpg" | "png" }> {
   await fs.rm(o.shardDir, { recursive: true, force: true });
@@ -257,6 +371,7 @@ async function renderSharded(o: {
         frameRange: b,
         outputPath: segPath,
         crf: o.crf,
+        complianceLabel: o.complianceLabel,
         x264Threads: threads,
         subtitleFile: segSubtitle,
         onProgress: (done) => {
@@ -279,11 +394,12 @@ async function renderSharded(o: {
   });
 
   const { audioPath, bgmPath } = o.audio;
-  if (audioPath || bgmPath) {
+  if (audioPath || bgmPath || (o.audio.tracks?.length ?? 0) > 0) {
     await muxAudio({
       videoPath: concatPath,
       audioPath,
       bgmPath,
+      tracks: o.audio.tracks,
       bgmVolume: o.audio.bgmVolume,
       duckBgm: o.audio.bgmDuck,
       outputPath: o.outputPath,
@@ -318,8 +434,11 @@ async function persistJob(job: RenderJob): Promise<void> {
   const payload = {
     id: job.id,
     status: job.status,
+    tool: job.tool,
+    params: job.params,
     url: job.url,
     outputPath: job.outputPath,
+    outputPaths: job.outputPaths,
     createdAt: job.createdAt,
     progress: job.progress,
     frames: job.frames,
@@ -327,6 +446,7 @@ async function persistJob(job: RenderJob): Promise<void> {
     elapsedSec: job.elapsedSec,
     error: job.error,
     audioPath: job.audioPath,
+    workDir: job.workDir,
     finishedAt: job.status === "running" ? undefined : Date.now(),
   };
   try {
@@ -360,8 +480,17 @@ async function loadJobFromDisk(id: string): Promise<RenderJob | undefined> {
   const job: RenderJob = {
     id,
     status: (data.status as JobStatus) ?? "error",
+    tool: data.tool === "render_video" || data.tool === "render_storyboard"
+      ? data.tool
+      : undefined,
+    params: data.params && typeof data.params === "object"
+      ? data.params as Record<string, unknown>
+      : undefined,
     url: typeof data.url === "string" ? data.url : "",
     outputPath: typeof data.outputPath === "string" ? data.outputPath : "",
+    outputPaths: Array.isArray(data.outputPaths)
+      ? data.outputPaths.filter((item): item is string => typeof item === "string")
+      : undefined,
     createdAt: typeof data.createdAt === "number" ? data.createdAt : Date.now(),
     progress: (data.progress as { done: number; total: number }) ?? { done: 0, total: 0 },
     frames: typeof data.frames === "number" ? data.frames : undefined,
@@ -369,6 +498,7 @@ async function loadJobFromDisk(id: string): Promise<RenderJob | undefined> {
     elapsedSec: typeof data.elapsedSec === "number" ? data.elapsedSec : undefined,
     error: typeof data.error === "string" ? data.error : undefined,
     audioPath: typeof data.audioPath === "string" ? data.audioPath : undefined,
+    workDir: typeof data.workDir === "string" ? data.workDir : undefined,
     done: Promise.resolve(),
   };
 
@@ -377,13 +507,10 @@ async function loadJobFromDisk(id: string): Promise<RenderJob | undefined> {
     const finished =
       job.outputPath !== "" &&
       (await fs.stat(job.outputPath).then((s) => s.size > 0).catch(() => false));
-    if (finished) {
-      job.status = "done";
-      job.error = undefined;
-    } else {
-      job.status = "error";
-      job.error = "任务在渲染途中随服务进程一起中断了，需要重新出片。";
-    }
+    job.status = recoverStatusAfterRestart(job.status, finished);
+    job.error = job.status === "interrupted"
+      ? "任务随服务进程中断，可用 resume_render 从原参数恢复。"
+      : undefined;
     void persistJob(job);
   }
   return job;
@@ -399,6 +526,20 @@ async function pruneJobRecords(maxAgeDays = 14): Promise<void> {
         .filter((name) => name.endsWith(".json"))
         .map(async (name) => {
           const full = path.join(jobsDir(), name);
+          const stat = await fs.stat(full).catch(() => undefined);
+          if (stat && stat.mtimeMs < cutoff) await fs.rm(full, { force: true }).catch(() => undefined);
+        }),
+    );
+  } catch {
+    /* 目录还不存在，忽略 */
+  }
+  try {
+    const entries = await fs.readdir(idempotencyDir());
+    await Promise.all(
+      entries
+        .filter((name) => name.endsWith(".json"))
+        .map(async (name) => {
+          const full = path.join(idempotencyDir(), name);
           const stat = await fs.stat(full).catch(() => undefined);
           if (stat && stat.mtimeMs < cutoff) await fs.rm(full, { force: true }).catch(() => undefined);
         }),
@@ -529,6 +670,21 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
 
   const stamp = Date.now();
   const transparent = Boolean(flags["transparent"]);
+  const transparentFormatArg = asString("transparent-format") as TransparentFormat | undefined;
+  if (
+    transparentFormatArg &&
+    !TRANSPARENT_FORMATS.includes(transparentFormatArg)
+  ) {
+    console.error(`❌ --transparent-format 只支持 webm 或 hevc（收到 ${transparentFormatArg}）`);
+    return 2;
+  }
+  const transparentFormat = resolveTransparentFormat(transparentFormatArg);
+  if (transparent && transparentFormat === "hevc") {
+    console.error(
+      "❌ 当前 FFmpeg 环境不支持可靠的 HEVC Alpha 编码；已拒绝交付普通 HEVC 伪透明片。请使用透明默认格式 webm。",
+    );
+    return 3;
+  }
   const sizesArg = asString("sizes");
   const cliSizes = planSizeTargets(
     sizesArg
@@ -541,6 +697,43 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
     width,
     height,
   );
+  const cliEstimateItems = cliSizes.map((sizeTarget) =>
+    estimateRender({
+      width: sizeTarget.width,
+      height: sizeTarget.height,
+      durationSec,
+      fps,
+      keepFrames: Boolean(flags["keep-frames"]),
+      transparent,
+    }),
+  );
+  const cliEstimate = {
+    frames: cliEstimateItems.reduce((sum, item) => sum + item.frames, 0),
+    estimatedOutputBytes: cliEstimateItems.reduce((sum, item) => sum + item.estimatedOutputBytes, 0),
+    estimatedFrameBytes: cliEstimateItems.reduce((sum, item) => sum + item.estimatedFrameBytes, 0),
+    estimatedTempBytes: cliEstimateItems.reduce((sum, item) => sum + item.estimatedTempBytes, 0),
+    estimatedDiskBytes: cliEstimateItems.reduce((sum, item) => sum + item.estimatedDiskBytes, 0),
+    estimatedSeconds: cliEstimateItems.reduce((sum, item) => sum + item.estimatedSeconds, 0),
+  };
+  if (flags["dry-run"]) {
+    console.log(JSON.stringify({ ok: true, dryRun: true, ...cliEstimate }, null, 2));
+    return 0;
+  }
+  const cliBudget = resolveBudget();
+  const cliBudgetBytes = asNumber("budget-bytes") ?? cliBudget.maxBytes;
+  const cliBudgetSeconds = asNumber("budget-seconds") ?? cliBudget.maxSeconds;
+  if (cliBudgetBytes > 0 && cliEstimate.estimatedDiskBytes > cliBudgetBytes) {
+    console.error(
+      `❌ 渲染预算不足：预计磁盘占用 ${formatMB(cliEstimate.estimatedDiskBytes)}，上限 ${formatMB(cliBudgetBytes)}。`,
+    );
+    return 2;
+  }
+  if (cliBudgetSeconds > 0 && cliEstimate.estimatedSeconds > cliBudgetSeconds) {
+    console.error(
+      `❌ 渲染预算不足：预计耗时 ${cliEstimate.estimatedSeconds}s，上限 ${cliBudgetSeconds}s。`,
+    );
+    return 2;
+  }
   const ext = transparent ? "webm" : "mp4";
   const outputPaths = cliSizes.map((s) =>
     path.join(outputDir, `${slugify(name)}${s.tag ? `-${s.tag}` : ""}-${stamp}.${ext}`),
@@ -560,9 +753,39 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
         Math.max(1, Math.floor(Math.round(durationSec * fps) / 60)),
       );
 
+  let cliTracks: NonNullable<Parameters<typeof renderSharded>[0]["audio"]["tracks"]> = [];
+  const audioTracksArg = asString("audio-tracks");
+  if (audioTracksArg) {
+    try {
+      const parsed = JSON.parse(audioTracksArg) as unknown;
+      if (!Array.isArray(parsed)) throw new Error("不是数组");
+      cliTracks = parsed.map((track, i) => {
+        if (!track || typeof track !== "object") throw new Error(`第 ${i + 1} 项不是对象`);
+        const value = track as Record<string, unknown>;
+        if (typeof value.path !== "string" || value.path.length === 0) {
+          throw new Error(`第 ${i + 1} 项缺少 path`);
+        }
+        if (typeof value.atSec !== "number" || value.atSec < 0) {
+          throw new Error(`第 ${i + 1} 项的 atSec 不合法`);
+        }
+        return {
+          path: value.path,
+          atSec: value.atSec,
+          volume: typeof value.volume === "number" ? value.volume : undefined,
+          fadeInSec: typeof value.fadeInSec === "number" ? value.fadeInSec : undefined,
+          fadeOutSec: typeof value.fadeOutSec === "number" ? value.fadeOutSec : undefined,
+        };
+      });
+    } catch (err) {
+      console.error(`❌ --audio-tracks JSON 不合法：${errorMessage(err)}`);
+      return 2;
+    }
+  }
+
   const cliAudio: Parameters<typeof renderSharded>[0]["audio"] = {
     audioPath: asString("audio"),
     audioVolume: asNumber("volume"),
+    tracks: cliTracks,
     bgmPath: asString("bgm"),
     bgmVolume: asNumber("bgm-volume"),
     bgmDuck: flags["no-duck"] ? false : undefined,
@@ -615,6 +838,7 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
           outputPath: outPath,
           shardDir: `${shardDir}${suffix}`,
           crf: asNumber("crf"),
+          complianceLabel: asString("compliance-label"),
           durationSec,
           subtitle: subtitlesArg
             ? { filePath: subtitlesArg, font: asString("subtitle-font"), outDir: subtitleDir, width: w, height: h }
@@ -655,9 +879,11 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
           bgmVolume: cliAudio.bgmVolume,
           audioFadeIn: cliAudio.fadeIn,
           audioFadeOut: cliAudio.fadeOut,
+          tracks: cliTracks,
           bgmDuck: cliAudio.bgmDuck,
           loudnorm: cliAudio.loudnorm,
           audioDurationSec: durationSec,
+          complianceLabel: asString("compliance-label"),
           subtitleFile: sizeSubtitle,
         });
       }
@@ -666,6 +892,13 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
         await fs.rm(framesDirForSize, { recursive: true, force: true }).catch(() => undefined);
       }
       const info = await probeVideo(outPath);
+      const complianceLabel = asString("compliance-label");
+      if (complianceLabel) {
+        await writeComplianceManifest(outPath, {
+          aiGenerated: true,
+          labelText: complianceLabel,
+        }, { tool: "cli-render", fps, durationSec });
+      }
       framesTotalOut += result.frames;
       outputs.push({ output: outPath, width: w, height: h, frames: result.frames, sizeBytes: info.sizeBytes });
     }
@@ -704,6 +937,10 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
 
 /* -------------------------------- MCP 服务 -------------------------------- */
 
+const taskStore = new DiskTaskStore(path.join(resolveWorkDir(), "mcp-tasks"));
+const taskMessageQueue = new InMemoryTaskMessageQueue();
+const taskRunClosers = new Map<string, () => Promise<void>>();
+
 const server = new McpServer(
   { name: "mcp-video", version: VERSION },
   {
@@ -716,6 +953,434 @@ const server = new McpServer(
       "渲染默认单任务串行（并发上限可配），后提交的会排队；不想等了用 cancel_render 取消。",
       "页面需暴露 window.__seek(tMs) 并由 t 纯函数推导画面，不要用 setTimeout / Date.now / Math.random 驱动视觉。",
     ].join("\n"),
+    capabilities: {
+      tasks: { requests: { tools: { call: {} } } },
+    },
+    taskStore,
+    taskMessageQueue,
+  },
+);
+
+server.experimental.tasks.registerToolTask(
+  "render_video_task",
+  {
+    title: "通过 MCP Tasks 异步渲染短片",
+    description:
+      "Task 增强版短片渲染入口。返回任务后可用 tasks/get、tasks/result 和 tasks/cancel 查询、取回或取消；状态完成仍保留 render_video 的兼容 jobId。",
+    inputSchema: {
+      page: z.string().optional(),
+      html: z.string().optional(),
+      durationSec: z.number().min(0.2).max(180).optional(),
+      fps: z.number().int().min(1).max(60).optional(),
+      size: z.enum(["vertical", "square", "landscape", "portrait"]).optional(),
+      name: z.string().optional(),
+      waitSec: z.number().min(1).max(240).optional(),
+    },
+    execution: { taskSupport: "optional" },
+  },
+  {
+    async createTask(args, extra) {
+      const task = await extra.taskStore.createTask({
+        ttl: extra.taskRequestedTtl,
+      });
+      await extra.taskStore.updateTaskStatus(task.taskId, "working", "正在渲染");
+      void (async () => {
+        const transport = new StdioClientTransport({
+          command: process.execPath,
+          args: [path.resolve("dist/index.js")],
+          stderr: "inherit",
+        });
+        const client = new Client(
+          { name: "render-video-task", version: "0.0.1" },
+          { capabilities: {} },
+        );
+        let pollTimer: NodeJS.Timeout | undefined;
+        try {
+          await client.connect(transport);
+          taskRunClosers.set(task.taskId, () => client.close());
+          pollTimer = setInterval(() => {
+            void (async () => {
+              const current = await extra.taskStore.getTask(task.taskId);
+              if (current?.status !== "cancelled") return;
+              clearInterval(pollTimer);
+              taskRunClosers.delete(task.taskId);
+              await client.close().catch(() => undefined);
+            })();
+          }, 250);
+          const result = await client.callTool(
+            {
+              name: "render_video",
+              arguments: { ...args, waitSec: args.waitSec ?? 180 },
+            },
+            undefined,
+            { timeout: 300_000 },
+          );
+          const current = await extra.taskStore.getTask(task.taskId);
+          if (!current || current.status === "cancelled") return;
+          await extra.taskStore.storeTaskResult(
+            task.taskId,
+            result.isError ? "failed" : "completed",
+            result,
+          );
+        } catch (err) {
+          const current = await extra.taskStore.getTask(task.taskId);
+          if (current && current.status !== "cancelled") {
+            await extra.taskStore.storeTaskResult(task.taskId, "failed", {
+              content: [{
+                type: "text",
+                text: `❌ MCP Task 渲染失败：${errorMessage(err)}`,
+              }],
+              isError: true,
+            });
+          }
+        } finally {
+          if (pollTimer) clearInterval(pollTimer);
+          taskRunClosers.delete(task.taskId);
+          await client.close().catch(() => undefined);
+        }
+      })();
+      return { task };
+    },
+    async getTask(_args, extra) {
+      const task = await extra.taskStore.getTask(extra.taskId);
+      return task as unknown as GetTaskResult;
+    },
+    async getTaskResult(_args, extra) {
+      const result = await extra.taskStore.getTaskResult(extra.taskId);
+      return result as unknown as CallToolResult;
+    },
+  },
+);
+
+server.registerTool(
+  "rerender_asset",
+  {
+    title: "按原参数重新渲染资产",
+    description:
+      "读取已完成任务的原始参数，通过受控子 MCP 进程提交原来的 render_video 或 render_storyboard 新任务。只复制渲染参数，不复制幂等键或同步等待时长；可覆盖参数并可先 dryRun。",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      jobId: z.string().describe("已完成的 render_video 或 render_storyboard 任务 id"),
+      overrides: z
+        .record(z.string(), z.unknown())
+        .optional()
+        .describe("覆盖原参数，如 name、durationSec、fps、size、crf 或 budgetSeconds"),
+      dryRun: z.boolean().optional().describe("只复刻并估算，不提交新渲染任务"),
+      waitSec: z.number().min(1).max(240).optional().describe("新任务同步等待秒数，默认 40"),
+      timeoutSec: z.number().min(5).max(600).optional().describe("等子 MCP 回传的最长秒数，默认 300"),
+    },
+  },
+  async (args) => {
+    if (!/^[A-Za-z0-9_-]+$/.test(args.jobId)) {
+      return toolError(`❌ 任务 id 不合法：${args.jobId}`);
+    }
+    const original = jobs.get(args.jobId) ?? (await loadJobFromDisk(args.jobId));
+    if (!original) return toolError(`❌ 找不到任务 ${args.jobId}`);
+    if (original.status !== "done") {
+      return toolError(`❌ 任务 ${args.jobId} 当前状态是 ${original.status}，只有已完成任务可复刻`);
+    }
+    if (!original.tool || !original.params) {
+      return toolError(`❌ 任务 ${args.jobId} 缺少原始渲染参数或工具类型，无法复刻`);
+    }
+
+    const copied = { ...original.params };
+    delete copied.idempotencyKey;
+    delete copied.waitSec;
+    delete copied.dryRun;
+    const recipe = {
+      ...copied,
+      ...(args.overrides ?? {}),
+      dryRun: args.dryRun ?? false,
+      waitSec: args.waitSec ?? 40,
+      idempotencyKey: `rerender-${args.jobId}-${Date.now().toString(36)}`,
+    };
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.resolve("dist/index.js")],
+      stderr: "inherit",
+    });
+    const client = new Client({ name: "rerender-asset", version: "0.0.1" }, { capabilities: {} });
+
+    try {
+      await client.connect(transport);
+      const result = await client.callTool(
+        { name: original.tool, arguments: recipe },
+        undefined,
+        { timeout: (args.timeoutSec ?? 300) * 1000 },
+      );
+      const resultContent = Array.isArray(result.content)
+        ? result.content as Array<{ type?: string; text?: string }>
+        : [];
+      const firstText =
+        resultContent.find((item) => item.type === "text")?.text ??
+        "子 MCP 已返回复刻结果。";
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `${args.dryRun ? "📊 已复刻并预估" : "♻️ 已提交复刻"}（来源任务 ${args.jobId}）\n` +
+              `${firstText}`,
+          },
+        ],
+        structuredContent: {
+          sourceJobId: args.jobId,
+          tool: original.tool,
+          dryRun: args.dryRun ?? false,
+          recipe,
+          result: result.structuredContent ?? undefined,
+        },
+        ...(result.isError ? { isError: true } : {}),
+      };
+    } catch (err) {
+      return toolError(`❌ 资产复刻失败：${errorMessage(err)}`);
+    } finally {
+      await client.close().catch(() => undefined);
+    }
+  },
+);
+
+const generationJobs = new Map<string, GenerationJob>();
+
+server.registerTool(
+  "generate_asset",
+  {
+    title: "提交生成式图片或视频素材",
+    description:
+      "通过环境变量配置的生成网关提交可灵、即梦或自定义生成任务；API Key 不作为参数传入。提交后可用 get_generation 轮询，完成后返回可导入素材 URL。",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      provider: z.enum(["custom", "kling", "jimeng"]).optional().describe("网关显示名，不决定官方端点；实际端点来自环境变量"),
+      prompt: z.string().min(1).max(4000).describe("生成提示词"),
+      seconds: z.number().min(1).max(30).optional().describe("目标时长（秒），图片任务可省略"),
+      aspectRatio: z.enum(["vertical", "square", "landscape"]).optional(),
+      negativePrompt: z.string().max(2000).optional(),
+      imageUrl: z.string().url().optional().describe("图生图/图生视频参考图公开 URL"),
+      waitSec: z.number().min(1).max(240).optional().describe("同步等待秒数，默认 15"),
+    },
+  },
+  async (args) => {
+    try {
+      const submitted = await submitGeneration(args.provider ?? "custom", {
+        prompt: args.prompt,
+        seconds: args.seconds,
+        aspectRatio: args.aspectRatio,
+        negativePrompt: args.negativePrompt,
+        imageUrl: args.imageUrl,
+      });
+      const stamp = Date.now();
+      const id = `g${stamp.toString(36)}`;
+      const job: GenerationJob = {
+        id,
+        provider: submitted.config.name,
+        status: "queued",
+        prompt: args.prompt,
+        createdAt: stamp,
+        updatedAt: stamp,
+        statusUrl: submitted.statusUrl,
+        assets: [],
+      };
+      generationJobs.set(id, job);
+      const jobsDir = generationJobsDir(resolveWorkDir());
+      await persistGenerationJob(jobsDir, job);
+
+      const deadline = Date.now() + (args.waitSec ?? 15) * 1000;
+      while (Date.now() < deadline) {
+        if (!submitted.statusUrl) break;
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        try {
+          const polled = await pollGeneration(submitted.config, submitted.statusUrl);
+          job.status = polled.status;
+          job.statusUrl = submitted.statusUrl;
+          job.assets = polled.assets;
+          job.error = polled.error;
+          job.rawStatus = polled.rawStatus;
+          job.updatedAt = Date.now();
+          await persistGenerationJob(jobsDir, job);
+          if (job.status === "done" || job.status === "error") break;
+        } catch (err) {
+          job.status = "running";
+          job.error = errorMessage(err);
+          job.updatedAt = Date.now();
+          await persistGenerationJob(jobsDir, job);
+        }
+      }
+
+      return {
+        content: [{
+          type: "text",
+          text:
+            `${job.status === "done" ? "✅ 已生成" : job.status === "error" ? "❌ 生成失败" : "⏳ 正在生成"}：generationId=${id}\n` +
+            `provider=${job.provider} · status=${job.rawStatus ?? job.status}\n` +
+            (job.assets.length > 0 ? `素材：\n${job.assets.join("\n")}` : `稍后调用 get_generation 查询。`) +
+            (job.error ? `\n${job.error}` : ""),
+        }],
+        structuredContent: job as unknown as Record<string, unknown>,
+        ...(job.status === "error" ? { isError: true } : {}),
+      };
+    } catch (err) {
+      return toolError(`❌ 提交生成任务失败：${errorMessage(err)}`);
+    }
+  },
+);
+
+server.registerTool(
+  "get_generation",
+  {
+    title: "查询生成式素材任务",
+    description: "按 generationId 查询图片/视频生成状态、素材 URL 和错误信息。",
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    inputSchema: {
+      generationId: z.string().regex(/^[A-Za-z0-9_-]+$/),
+    },
+  },
+  async ({ generationId }) => {
+    const jobsDir = generationJobsDir(resolveWorkDir());
+    const job = generationJobs.get(generationId) ??
+      (await loadGenerationJob(jobsDir, generationId));
+    if (!job) return toolError(`❌ 找不到生成任务 ${generationId}`);
+    if (job.statusUrl && (job.status === "queued" || job.status === "running")) {
+      try {
+        const config: GenerationProviderConfig = {
+          name: job.provider as GenerationProviderConfig["name"],
+          submitUrl: "",
+          statusUrlTemplate: "",
+          apiKey: process.env.VIDEO_MCP_GENERATOR_API_KEY,
+          authHeader: process.env.VIDEO_MCP_GENERATOR_AUTH_HEADER,
+          allowPrivate: process.env.VIDEO_MCP_GENERATOR_ALLOW_PRIVATE === "1",
+        };
+        const polled = await pollGeneration(config, job.statusUrl);
+        job.status = polled.status;
+        job.rawStatus = polled.rawStatus;
+        job.assets = polled.assets;
+        job.error = polled.error;
+        job.updatedAt = Date.now();
+        generationJobs.set(generationId, job);
+        await persistGenerationJob(jobsDir, job);
+      } catch (err) {
+        job.error = errorMessage(err);
+        job.updatedAt = Date.now();
+        await persistGenerationJob(jobsDir, job);
+      }
+    }
+    return {
+      content: [{
+        type: "text",
+        text:
+          `${job.status === "done" ? "✅ 已完成" : job.status === "error" ? "❌ 失败" : "⏳ 进行中"}：${generationId}\n` +
+          `provider=${job.provider} · status=${job.rawStatus ?? job.status}\n` +
+          (job.assets.length > 0 ? job.assets.join("\n") : "暂无成品 URL") +
+          (job.error ? `\n${job.error}` : ""),
+      }],
+      structuredContent: job as unknown as Record<string, unknown>,
+      ...(job.status === "error" ? { isError: true } : {}),
+    };
+  },
+);
+
+server.registerTool(
+  "import_generation",
+  {
+    title: "导入已完成的生成式素材",
+    description:
+      "读取已完成的 generationId，将所有成品素材下载到受控素材目录，并为每份文件写入来源 provenance。导入后的 absolute path 可直接用于 render_storyboard.assetPath。",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      generationId: z.string().regex(/^[A-Za-z0-9_-]+$/),
+      namePrefix: z.string().max(80).optional().describe("导入文件名前缀，默认使用 generationId"),
+      maxBytesMb: z.number().min(1).max(500).optional().describe("每份素材大小上限（MB），默认 500"),
+      timeoutSec: z.number().min(1).max(300).optional().describe("每份素材下载超时秒数，默认 60"),
+    },
+  },
+  async (args) => {
+    const jobsDir = generationJobsDir(resolveWorkDir());
+    const job = generationJobs.get(args.generationId) ??
+      (await loadGenerationJob(jobsDir, args.generationId));
+    if (!job) return toolError(`❌ 找不到生成任务 ${args.generationId}`);
+    if (job.status !== "done") {
+      return toolError(
+        `❌ 生成任务 ${args.generationId} 当前状态是 ${job.status}，只有完成后才能导入素材。`,
+      );
+    }
+    if (job.assets.length === 0) {
+      return toolError(`❌ 生成任务 ${args.generationId} 没有成品素材 URL`);
+    }
+
+    const outputDir = path.join(resolveOutputDir(), "assets");
+    const prefix = (args.namePrefix ?? args.generationId)
+      .replace(/[\\/:*?"<>|\s]+/g, "-")
+      .replace(/^-|-$/g, "") || args.generationId;
+    const imported: Record<string, unknown>[] = [];
+    const failures: string[] = [];
+
+    for (let i = 0; i < job.assets.length; i += 1) {
+      const sourceUrl = job.assets[i];
+      try {
+        const result = await importAsset(sourceUrl, {
+          outputDir,
+          name: `${prefix}-${i + 1}`,
+          maxBytes: args.maxBytesMb
+            ? Math.round(args.maxBytesMb * 1024 * 1024)
+            : undefined,
+          timeoutSec: args.timeoutSec,
+          allowPrivate: process.env.VIDEO_MCP_GENERATOR_ALLOW_PRIVATE === "1",
+        });
+        await writeComplianceManifest(result.path, {
+          aiGenerated: true,
+          labelText: "AI生成内容",
+          sourcePlatform: job.provider,
+          sourceUrl,
+          prompt: job.prompt,
+        }, {
+          generationId: job.id,
+          provider: job.provider,
+          kind: result.kind,
+        });
+        imported.push({
+          ...result,
+          sourceUrl,
+          provenancePath: `${result.path}.provenance.json`,
+        });
+      } catch (err) {
+        failures.push(`${sourceUrl}：${errorMessage(err)}`);
+      }
+    }
+
+    if (imported.length === 0) {
+      return toolError(`❌ 所有生成素材导入失败：\n${failures.join("\n")}`);
+    }
+    return {
+      content: [{
+        type: "text",
+        text:
+          `✅ 已导入 ${imported.length}/${job.assets.length} 个生成素材\n` +
+          imported.map((item) => String(item.path)).join("\n") +
+          (failures.length > 0 ? `\n⚠️ 部分失败：\n${failures.join("\n")}` : ""),
+      }],
+      structuredContent: {
+        generationId: job.id,
+        provider: job.provider,
+        imported,
+        failures,
+      },
+      ...(failures.length > 0 ? { isError: false } : {}),
+    };
   },
 );
 
@@ -805,6 +1470,12 @@ server.registerTool(
         .describe(
           "透明底视频：输出 .webm（VP9 + alpha，可直接叠在实拍上），页面背景强制透明。透明底不走分片、难度较慢，没有音频时最干净",
         ),
+      transparentFormat: z
+        .enum(TRANSPARENT_FORMATS)
+        .optional()
+        .describe(
+          "透明底格式：webm（默认，VP9 alpha）或 hevc（HEVC alpha MP4/MOV）。当前本地 ffmpeg 编码器若不支持 HEVC alpha 会明确报错，不会交付普通 HEVC 伪透明片。",
+        ),
       durationSec: z
         .number()
         .min(0.2)
@@ -817,6 +1488,19 @@ server.registerTool(
       hideSelectors: z.array(z.string()).optional().describe("额外隐藏的元素选择器"),
       audioPath: z.string().optional().describe("混入的音轨绝对路径（mp3/wav/m4a）"),
       audioVolume: z.number().min(0).max(4).optional().describe("音轨音量倍数，默认 1"),
+      audioTracks: z
+        .array(
+          z.object({
+            path: z.string().describe("音频绝对路径"),
+            atSec: z.number().min(0).max(3600).describe("从片头第几秒开始播放"),
+            volume: z.number().min(0).max(4).optional().describe("该轨线性增益，默认 1"),
+            fadeInSec: z.number().min(0).max(10).optional().describe("该轨淡入秒数，默认 0"),
+            fadeOutSec: z.number().min(0).max(10).optional().describe("该轨淡出秒数，默认 0"),
+          }),
+        )
+        .max(16)
+        .optional()
+        .describe("附加音轨；可用于音效、卡点旁白或分段提示，按 atSec 精确定位"),
       bgmPath: z
         .string()
         .optional()
@@ -832,6 +1516,18 @@ server.registerTool(
         .union([z.number().min(-30).max(-5), z.literal(false)])
         .optional()
         .describe("响度归一化目标 LUFS，默认 -14（抖音/B站等平台标准）；false 关闭"),
+      compliance: z
+        .object({
+          aiGenerated: z.boolean().describe("是否为 AI/合成素材"),
+          labelText: z.string().max(80).optional().describe("画面角落标识文字，如「AI生成内容」"),
+          sourcePlatform: z.string().optional().describe("素材来源平台"),
+          sourceUrl: z.string().url().optional().describe("素材来源或任务 URL"),
+          model: z.string().optional().describe("生成模型或版本"),
+          license: z.string().optional().describe("授权或许可说明"),
+          prompt: z.string().optional().describe("生成提示词摘要"),
+        })
+        .optional()
+        .describe("合规来源、生成标识和水印元数据"),
       subtitles: z
         .string()
         .optional()
@@ -864,6 +1560,15 @@ server.registerTool(
           "分片进程数，默认 1。每片各起一个浏览器 + 一个 ffmpeg，出的分段无损拼接（实测 1080×1920 15 秒片 -25%）。4 片在 8 核机上反而变慢，超长片建议 3",
         ),
       keepFrames: z.boolean().optional().describe("是否保留中间帧，默认 false"),
+      dryRun: z.boolean().optional().describe("只估算帧数、磁盘占用和耗时，不创建任务或渲染"),
+      budgetBytes: z.number().int().min(0).optional().describe("本次允许的估算磁盘占用上限（字节），0 表示不限；可用环境变量 VIDEO_MCP_BUDGET_BYTES 兜底"),
+      budgetSeconds: z.number().min(0).optional().describe("本次允许的估算渲染秒数上限，0 表示不限；可用环境变量 VIDEO_MCP_BUDGET_SECONDS 兜底"),
+      idempotencyKey: z
+        .string()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe("幂等键：同一键和同一参数重试时复用原任务，不重复渲染。未提供时使用 MCP 请求 id。"),
       waitSec: z
         .number()
         .min(1)
@@ -873,6 +1578,37 @@ server.registerTool(
     },
   },
   async (args, extra) => {
+    const identity = idempotencyIdentity("render_video", args, extra);
+    if (identity) {
+      const existing = await findIdempotentJob(identity);
+      if (existing && "fingerprintMismatch" in existing) {
+        return toolError("❌ 幂等键已用于另一组 render_video 参数，请换一个 idempotencyKey。");
+      }
+      if (existing) {
+        rememberJob(existing);
+        await Promise.race([
+          existing.done,
+          new Promise((resolve) => setTimeout(resolve, (args.waitSec ?? 40) * 1000)),
+        ]);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `♻️ 幂等重试复用既有任务 ${existing.id}\n${jobSummary(existing)}`,
+            },
+          ],
+          ...(existing.status === "error" || existing.status === "cancelled" ? { isError: true } : {}),
+        };
+      }
+    }
+
+    if (args.transparent && resolveTransparentFormat(args.transparentFormat) === "hevc") {
+      return toolError(
+        "❌ 当前 FFmpeg 环境不支持可靠的 HEVC Alpha 编码：libx265 会丢弃 alpha layer，hevc_videotoolbox 通常也不提供可复现的两轨 QuickTime alpha mux。\n" +
+        "已拒绝交付普通 HEVC MP4。请保持 transparentFormat=webm（默认，VP9 alpha），或提供专用 Apple HEVC Alpha 编码环境。",
+      );
+    }
+
     let target: ResolvedTarget;
     try {
       target = await resolveTarget(args);
@@ -903,6 +1639,56 @@ server.registerTool(
     const baseName = slugify(args.name ?? "video");
     // 多比例一次出：给了 sizes 就按顺序各渲一份，文件名带比例后缀；否则就是单份
     const sizeList = planSizeTargets(args.sizes, args.size, args.width, args.height);
+    const estimates = sizeList.map((sizeTarget) =>
+      estimateRender({
+        width: sizeTarget.width,
+        height: sizeTarget.height,
+        durationSec,
+        fps,
+        copies: 1,
+        keepFrames: args.keepFrames,
+        transparent: args.transparent,
+      }),
+    );
+    const estimate = {
+      frames: estimates.reduce((sum, item) => sum + item.frames, 0),
+      estimatedOutputBytes: estimates.reduce((sum, item) => sum + item.estimatedOutputBytes, 0),
+      estimatedFrameBytes: estimates.reduce((sum, item) => sum + item.estimatedFrameBytes, 0),
+      estimatedTempBytes: estimates.reduce((sum, item) => sum + item.estimatedTempBytes, 0),
+      estimatedDiskBytes: estimates.reduce((sum, item) => sum + item.estimatedDiskBytes, 0),
+      estimatedSeconds: estimates.reduce((sum, item) => sum + item.estimatedSeconds, 0),
+    };
+    const envBudget = resolveBudget();
+    const budgetBytes = args.budgetBytes ?? envBudget.maxBytes;
+    const budgetSeconds = args.budgetSeconds ?? envBudget.maxSeconds;
+    if (args.dryRun) {
+      return {
+        content: [{
+          type: "text",
+          text:
+            `📊 渲染预估（未创建任务）\n` +
+            `帧数：${estimate.frames} · 份数：${sizeList.length}\n` +
+            `预计成片：${formatMB(estimate.estimatedOutputBytes)} · 帧缓存：${formatMB(estimate.estimatedFrameBytes)} · 临时磁盘：${formatMB(estimate.estimatedTempBytes)}\n` +
+            `预计总磁盘：${formatMB(estimate.estimatedDiskBytes)} · 预计耗时：${estimate.estimatedSeconds}s`,
+        }],
+        structuredContent: {
+          dryRun: true,
+          ...estimate,
+          budgetBytes,
+          budgetSeconds,
+        },
+      };
+    }
+    if (budgetBytes > 0 && estimate.estimatedDiskBytes > budgetBytes) {
+      return toolError(
+        `❌ 渲染预算不足：预计磁盘占用 ${formatMB(estimate.estimatedDiskBytes)}，上限 ${formatMB(budgetBytes)}。`,
+      );
+    }
+    if (budgetSeconds > 0 && estimate.estimatedSeconds > budgetSeconds) {
+      return toolError(
+        `❌ 渲染预算不足：预计耗时 ${estimate.estimatedSeconds}s，上限 ${budgetSeconds}s。`,
+      );
+    }
     const ext = args.transparent ? "webm" : "mp4";
     const outputPaths = sizeList.map((s) =>
       path.join(resolveOutputDir(), `${baseName}${s.tag ? `-${s.tag}` : ""}-${stamp}.${ext}`),
@@ -937,6 +1723,9 @@ server.registerTool(
     const job: RenderJob = {
       id,
       status: "queued",
+      workDir: framesDir,
+      tool: "render_video",
+      params: args,
       url: target.url,
       outputPath,
       outputPaths: outputPaths.length > 1 ? outputPaths : undefined,
@@ -1026,6 +1815,7 @@ server.registerTool(
           const encodeOpts = {
             outputPath: outPath,
             crf: args.crf,
+            complianceLabel: args.compliance?.labelText,
             transparent: args.transparent,
             audioPath: args.audioPath,
             audioVolume: args.audioVolume,
@@ -1037,6 +1827,7 @@ server.registerTool(
             loudnorm: args.loudnorm,
             audioDurationSec: durationSec,
             subtitleFile: sizeSubtitle,
+            tracks: args.audioTracks,
           };
           const shardDirForSize = `${shardDir}${suffix}`;
           const stepStart = Date.now();
@@ -1048,6 +1839,7 @@ server.registerTool(
               outputPath: outPath,
               shardDir: shardDirForSize,
               crf: args.crf,
+              complianceLabel: args.compliance?.labelText,
               durationSec,
               subtitle: {
                 text: args.subtitles,
@@ -1060,6 +1852,7 @@ server.registerTool(
               audio: {
                 audioPath: args.audioPath,
                 audioVolume: args.audioVolume,
+                tracks: args.audioTracks,
                 bgmPath: args.bgmPath,
                 bgmVolume: args.bgmVolume,
                 bgmDuck: args.duckBgm,
@@ -1095,6 +1888,20 @@ server.registerTool(
         }
 
         const infos = await Promise.all(outputPaths.map((p) => probeVideo(p)));
+        if (args.compliance) {
+          const compliance = args.compliance;
+          await Promise.all(
+            outputPaths.map((p) =>
+              writeComplianceManifest(p, compliance, {
+                jobId: id,
+                tool: "render_video",
+                fps,
+                durationSec,
+                sizeTargets: sizeList,
+              }),
+            ),
+          );
+        }
         job.frames = framesDone;
         job.sizeBytes = infos.reduce((sum, i) => sum + i.sizeBytes, 0);
         job.elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
@@ -1132,6 +1939,7 @@ server.registerTool(
     })();
 
     rememberJob(job);
+    if (identity) void persistIdempotency(identity, job.id);
 
     const waitMs = (args.waitSec ?? 40) * 1000;
     await Promise.race([job.done, new Promise((resolve) => setTimeout(resolve, waitMs))]);
@@ -1158,6 +1966,9 @@ server.registerTool(
 
     const mimeType = args.transparent ? "video/webm" : "video/mp4";
     return {
+      _meta: {
+        ui: { resourceUri: mcpAppResourceUri(id) },
+      },
       content: [
         {
           type: "text",
@@ -1192,6 +2003,8 @@ server.registerTool(
           z.object({
             page: z.string().optional().describe("该段的路由或完整 URL，省略则用全局 page"),
             html: z.string().optional().describe("该段的内联 HTML，省略则用全局 html"),
+            assetPath: z.string().optional().describe("本地图片或视频素材绝对路径（jpg/png/webp/gif/mp4/webm/mov/mkv）"),
+            assetFit: z.enum(["cover", "contain"]).optional().describe("素材适配方式，默认 cover"),
             durationSec: z
               .number()
               .min(0.2)
@@ -1215,6 +2028,8 @@ server.registerTool(
         .describe("分镜列表，最多 20 段"),
       page: z.string().optional().describe("全局默认页面，续切时只给这一个"),
       html: z.string().optional().describe("全局默认内联 HTML"),
+      assetPath: z.string().optional().describe("全局默认本地图片或视频素材，分段可覆盖"),
+      assetFit: z.enum(["cover", "contain"]).optional().describe("全局素材适配方式"),
       name: z.string().optional().describe("输出文件名（不含扩展名）"),
       size: z
         .enum(["vertical", "square", "landscape", "portrait"])
@@ -1229,12 +2044,37 @@ server.registerTool(
         .optional()
         .describe("整片音轨绝对路径（各段都没配音轨时才生效）"),
       audioVolume: z.number().min(0).max(4).optional(),
+      audioTracks: z
+        .array(
+          z.object({
+            path: z.string(),
+            atSec: z.number().min(0).max(3600),
+            volume: z.number().min(0).max(4).optional(),
+            fadeInSec: z.number().min(0).max(10).optional(),
+            fadeOutSec: z.number().min(0).max(10).optional(),
+          }),
+        )
+        .max(16)
+        .optional()
+        .describe("整片附加音轨，按片内绝对秒定位"),
       audioFadeIn: z.number().min(0).max(10).optional().describe("整片音轨开头淡入秒数，默认 0.3；0 关闭"),
       audioFadeOut: z.number().min(0).max(10).optional().describe("整片音轨结尾淡出秒数，默认 0.5；0 关闭"),
       loudnorm: z
         .union([z.number().min(-30).max(-5), z.literal(false)])
         .optional()
         .describe("整片响度归一化目标 LUFS，默认 -14；false 关闭。只在整片音轨模式生效"),
+      compliance: z
+        .object({
+          aiGenerated: z.boolean(),
+          labelText: z.string().max(80).optional(),
+          sourcePlatform: z.string().optional(),
+          sourceUrl: z.string().url().optional(),
+          model: z.string().optional(),
+          license: z.string().optional(),
+          prompt: z.string().optional(),
+        })
+        .optional()
+        .describe("合规来源、生成标识和水印元数据"),
       subtitles: z
         .string()
         .optional()
@@ -1255,16 +2095,49 @@ server.registerTool(
         .optional()
         .describe("转场时长（秒），默认 0.6。总时长会按段数减少（每接一处少这么多）"),
       keepFrames: z.boolean().optional().describe("保留中间帧，默认 false"),
+      dryRun: z.boolean().optional().describe("只估算帧数、磁盘占用和耗时，不创建任务或渲染"),
+      budgetBytes: z.number().int().min(0).optional().describe("本次允许的估算磁盘占用上限（字节），0 表示不限"),
+      budgetSeconds: z.number().min(0).optional().describe("本次允许的估算渲染秒数上限，0 表示不限"),
+      idempotencyKey: z
+        .string()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe("幂等键：同一键和同一参数重试时复用原任务，不重复渲染。未提供时使用 MCP 请求 id。"),
       waitSec: z.number().min(1).max(240).optional().describe("同步等待上限（秒），默认 40"),
     },
   },
   async (args, extra) => {
+    const identity = idempotencyIdentity("render_storyboard", args, extra);
+    if (identity) {
+      const existing = await findIdempotentJob(identity);
+      if (existing && "fingerprintMismatch" in existing) {
+        return toolError("❌ 幂等键已用于另一组 render_storyboard 参数，请换一个 idempotencyKey。");
+      }
+      if (existing) {
+        rememberJob(existing);
+        await Promise.race([
+          existing.done,
+          new Promise((resolve) => setTimeout(resolve, (args.waitSec ?? 40) * 1000)),
+        ]);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `♻️ 幂等重试复用既有任务 ${existing.id}\n${jobSummary(existing)}`,
+            },
+          ],
+          ...(existing.status === "error" || existing.status === "cancelled" ? { isError: true } : {}),
+        };
+      }
+    }
+
     const { segments } = args;
     // 校验失败走 isError 结果，不要 throw：抛出去客户端只看到「tool call failed」，
     // 拿不到「第几段缺 page」这种可操作的信息。
     const missing = segments
       .map((s, i) => ({ i: i + 1, s }))
-      .filter(({ s }) => !s.page && !s.html && !args.page && !args.html);
+      .filter(({ s }) => !s.page && !s.html && !s.assetPath && !args.page && !args.html && !args.assetPath);
     if (missing.length > 0) {
       return toolError(
         `❌ 参数不合法：第 ${missing.map(({ i }) => i).join("、")} 段既没有自己的 page/html，` +
@@ -1298,6 +2171,46 @@ server.registerTool(
     }
     const segs = segments.map((s, i) => ({ ...s, durationSec: segDurations[i] }));
     const audioDriven = segments.map((s) => s.durationSec === undefined);
+    const storyboardEstimate = estimateRender({
+      width,
+      height,
+      durationSec: segs.reduce((sum, segment) => sum + segment.durationSec, 0),
+      fps,
+      keepFrames: args.keepFrames,
+    });
+    const storyboardBudget = resolveBudget();
+    const storyboardBudgetBytes = args.budgetBytes ?? storyboardBudget.maxBytes;
+    const storyboardBudgetSeconds = args.budgetSeconds ?? storyboardBudget.maxSeconds;
+    if (args.dryRun) {
+      return {
+        content: [{
+          type: "text",
+          text:
+            `📊 分镜预估（未创建任务）\n` +
+            `段数：${segs.length} · 帧数：${storyboardEstimate.frames}\n` +
+            `预计成片：${formatMB(storyboardEstimate.estimatedOutputBytes)} · 帧缓存：${formatMB(storyboardEstimate.estimatedFrameBytes)}\n` +
+            `预计临时磁盘：${formatMB(storyboardEstimate.estimatedTempBytes)} · 预计耗时：${storyboardEstimate.estimatedSeconds}s`,
+        }],
+        structuredContent: {
+          dryRun: true,
+          segmentCount: segs.length,
+          durationSec: segs.reduce((sum, segment) => sum + segment.durationSec, 0),
+          ...storyboardEstimate,
+          budgetBytes: storyboardBudgetBytes,
+          budgetSeconds: storyboardBudgetSeconds,
+        },
+      };
+    }
+    if (storyboardBudgetBytes > 0 && storyboardEstimate.estimatedDiskBytes > storyboardBudgetBytes) {
+      return toolError(
+        `❌ 渲染预算不足：预计磁盘占用 ${formatMB(storyboardEstimate.estimatedDiskBytes)}，上限 ${formatMB(storyboardBudgetBytes)}。`,
+      );
+    }
+    if (storyboardBudgetSeconds > 0 && storyboardEstimate.estimatedSeconds > storyboardBudgetSeconds) {
+      return toolError(
+        `❌ 渲染预算不足：预计耗时 ${storyboardEstimate.estimatedSeconds}s，上限 ${storyboardBudgetSeconds}s。`,
+      );
+    }
     const stamp = Date.now();
     const id = `sb${stamp.toString(36)}`;
     const outputPath = path.join(
@@ -1310,6 +2223,9 @@ server.registerTool(
     const job: RenderJob = {
       id,
       status: "queued",
+      workDir: workRoot,
+      tool: "render_storyboard",
+      params: args,
       url: `分镜 · ${segs.length} 段`,
       outputPath,
       createdAt: stamp,
@@ -1331,7 +2247,7 @@ server.registerTool(
         void persistJob(job);
         // 流水线模式不再由 captureFrames 顺带建目录，分段成片的父目录得自己建
         await fs.mkdir(workRoot, { recursive: true });
-        if (args.page || args.html) globalTarget = await resolveTarget(args);
+        if (args.page || args.html || args.assetPath) globalTarget = await resolveTarget(args);
         const hasSegmentAudio = segs.some((s) => Boolean(s.audioPath));
 
         const segmentFiles: string[] = [];
@@ -1339,7 +2255,7 @@ server.registerTool(
 
         for (let i = 0; i < segs.length; i += 1) {
           const seg = segs[i];
-          const ownTarget = seg.page || seg.html ? await resolveTarget(seg) : undefined;
+          const ownTarget = seg.page || seg.html || seg.assetPath ? await resolveTarget(seg) : undefined;
           const target = ownTarget ?? globalTarget;
           if (!target) throw new Error(`第 ${i + 1} 段找不到可渲染的页面。`);
 
@@ -1404,6 +2320,7 @@ server.registerTool(
             const segEncode = {
               outputPath: segOutput,
               crf: args.crf,
+              complianceLabel: args.compliance?.labelText,
               audioPath: seg.audioPath,
               audioVolume: args.audioVolume,
               silenceSec: hasSegmentAudio && !seg.audioPath ? seg.durationSec : undefined,
@@ -1467,13 +2384,14 @@ server.registerTool(
           });
         }
 
-        if (args.audioPath && !hasSegmentAudio) {
+        if ((args.audioPath || args.audioTracks?.length) && !hasSegmentAudio) {
           // 整片混音：淡入淡出与响度归一化在这一步统一做（分段编码时全部关掉）。
           // 片长直接量拼好的成片，转场吃掉的那点时长也算得准。
           const concatSec = await probeMediaDuration(concatPath).catch(() => undefined);
           await muxAudio({
             videoPath: concatPath,
             audioPath: args.audioPath,
+            tracks: args.audioTracks,
             outputPath,
             volume: args.audioVolume,
             fadeInSec: args.audioFadeIn,
@@ -1489,6 +2407,21 @@ server.registerTool(
         }
 
         const info = await probeVideo(outputPath);
+        if (args.compliance) {
+          await writeComplianceManifest(outputPath, args.compliance, {
+            jobId: id,
+            tool: "render_storyboard",
+            fps,
+            durationSec: segs.reduce((sum, segment) => sum + segment.durationSec, 0),
+            segments: segs.map((segment) => ({
+              page: segment.page,
+              html: segment.html ? true : undefined,
+              assetPath: segment.assetPath,
+              durationSec: segment.durationSec,
+              note: segment.note,
+            })),
+          });
+        }
         job.frames = segs.reduce((sum, s) => sum + Math.round(s.durationSec * fps), 0);
         job.sizeBytes = info.sizeBytes;
         job.elapsedSec = Math.round((Date.now() - startedAt) / 100) / 10;
@@ -1520,6 +2453,7 @@ server.registerTool(
     })();
 
     rememberJob(job);
+    if (identity) void persistIdempotency(identity, job.id);
     await Promise.race([
       job.done,
       new Promise((resolve) => setTimeout(resolve, (args.waitSec ?? 40) * 1000)),
@@ -1528,7 +2462,7 @@ server.registerTool(
     const plan = segs
       .map(
         (s, i) =>
-          `${i + 1}. ${s.note ?? s.page ?? (s.html ? "内联 HTML" : "续切")} · ${s.durationSec}s` +
+          `${i + 1}. ${s.note ?? s.page ?? (s.html ? "内联 HTML" : s.assetPath ? `素材 ${path.basename(s.assetPath)}` : "续切")} · ${s.durationSec}s` +
           (audioDriven[i] ? "（音轨）" : ""),
       )
       .join("\n");
@@ -1565,6 +2499,9 @@ server.registerTool(
     }
 
     return {
+      _meta: {
+        ui: { resourceUri: mcpAppResourceUri(id) },
+      },
       content: [
         {
           type: "text",
@@ -1595,14 +2532,22 @@ server.registerTool(
     },
     outputSchema: {
       jobId: z.string(),
-      status: z.enum(["queued", "running", "done", "cancelled", "error"]),
+      status: z.enum(["queued", "running", "done", "cancelled", "error", "interrupted"]),
       progress: z.object({ done: z.number(), total: z.number() }),
       frames: z.number().optional(),
       sizeBytes: z.number().optional(),
       elapsedSec: z.number().optional(),
       outputPath: z.string(),
+      outputPaths: z.array(z.string()).optional(),
       url: z.string(),
       error: z.string().optional(),
+      params: z.record(z.string(), z.unknown()).optional(),
+      rerenderRecipe: z
+        .object({
+          tool: z.enum(["render_video", "render_storyboard"]),
+          params: z.record(z.string(), z.unknown()),
+        })
+        .optional(),
     },
   },
   async ({ jobId }) => {
@@ -1633,14 +2578,31 @@ server.registerTool(
       sizeBytes: job.sizeBytes,
       elapsedSec: job.elapsedSec,
       outputPath: job.outputPath,
+      outputPaths: job.outputPaths,
       url: job.url,
       error: job.error,
+      params: job.params,
+      ...(job.tool && job.params
+        ? {
+            rerenderRecipe: {
+              tool: job.tool,
+              params: Object.fromEntries(
+                Object.entries(job.params).filter(
+                  ([key]) => key !== "idempotencyKey" && key !== "waitSec",
+                ),
+              ),
+            },
+          }
+        : {}),
     };
 
     if (job.status !== "done") {
       return { content: [{ type: "text", text: jobSummary(job) }], structuredContent: data };
     }
     return {
+      _meta: {
+        ui: { resourceUri: mcpAppResourceUri(job.id) },
+      },
       content: [
         { type: "text", text: jobSummary(job) },
         {
@@ -1655,6 +2617,247 @@ server.registerTool(
     };
   },
 );
+
+server.registerTool(
+  "resume_render",
+  {
+    title: "恢复中断的渲染任务",
+    description:
+      "恢复进程重启后标记为 interrupted 的任务。会校验原成片是否已落盘，并用原始参数通过受控子 MCP 重新提交；不会误复用已失效的浏览器进程或部分帧。",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      jobId: z.string().describe("中断任务的 jobId"),
+      overrides: z.record(z.string(), z.unknown()).optional().describe("可覆盖原参数，如 name、durationSec 或 fps"),
+      waitSec: z.number().min(1).max(240).optional().describe("恢复任务同步等待秒数，默认 40"),
+      timeoutSec: z.number().min(5).max(600).optional().describe("恢复提交最长等待秒数，默认 300"),
+    },
+  },
+  async (args) => {
+    if (!/^[A-Za-z0-9_-]+$/.test(args.jobId)) {
+      return toolError(`❌ 任务 id 不合法：${args.jobId}`);
+    }
+    const original = jobs.get(args.jobId) ?? (await loadJobFromDisk(args.jobId));
+    if (!original) return toolError(`❌ 找不到任务 ${args.jobId}`);
+    if (original.status === "done") {
+      return {
+        content: [{ type: "text", text: `任务 ${args.jobId} 已完成，无需恢复。\n成片：${original.outputPath}` }],
+      };
+    }
+    if (original.status !== "interrupted") {
+      return toolError(`❌ 任务 ${args.jobId} 当前状态是 ${original.status}，只有 interrupted 状态可恢复`);
+    }
+    if (!original.tool || !original.params) {
+      return toolError(`❌ 任务 ${args.jobId} 缺少原始参数或工具类型，无法恢复`);
+    }
+
+    const recipe = { ...original.params };
+    delete recipe.idempotencyKey;
+    delete recipe.waitSec;
+    delete recipe.dryRun;
+    Object.assign(recipe, args.overrides ?? {});
+    recipe.waitSec = args.waitSec ?? 40;
+    recipe.idempotencyKey = `resume-${args.jobId}-${Date.now().toString(36)}`;
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.resolve("dist/index.js")],
+      stderr: "inherit",
+    });
+    const client = new Client({ name: "resume-render", version: "0.0.1" }, { capabilities: {} });
+    try {
+      await client.connect(transport);
+      const result = await client.callTool(
+        { name: original.tool, arguments: recipe },
+        undefined,
+        { timeout: (args.timeoutSec ?? 300) * 1000 },
+      );
+      const resultContent = Array.isArray(result.content)
+        ? result.content as Array<{ type?: string; text?: string }>
+        : [];
+      const text = resultContent.find((item) => item.type === "text")?.text ?? "恢复任务已提交。";
+      return {
+        content: [{ type: "text", text: `♻️ 已恢复任务 ${args.jobId}\n${text}` }],
+        structuredContent: {
+          sourceJobId: args.jobId,
+          tool: original.tool,
+          recipe,
+          result: result.structuredContent ?? undefined,
+        },
+        ...(result.isError ? { isError: true } : {}),
+      };
+    } catch (err) {
+      return toolError(`❌ 恢复任务失败：${errorMessage(err)}`);
+    } finally {
+      await client.close().catch(() => undefined);
+    }
+  },
+);
+
+server.registerTool(
+  "import_asset",
+  {
+    title: "导入外部图片或视频素材",
+    description:
+      "下载生成平台或对象存储返回的图片/视频到受控素材目录，并校验 HTTP 类型、大小和私网地址。可直接作为 render_storyboard 的 assetPath。",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      url: z.string().url().describe("素材的公开 http(s) URL"),
+      name: z.string().optional().describe("自定义素材名，不含扩展名"),
+      maxBytesMb: z.number().min(1).max(500).optional().describe("大小上限（MB），默认 500"),
+      timeoutSec: z.number().min(1).max(300).optional().describe("下载超时秒数，默认 60"),
+      allowPrivateUrl: z.boolean().optional().describe("允许私网地址，仅用于受控开发环境，默认 false"),
+    },
+  },
+  async (args) => {
+    try {
+      const outputDir = path.join(resolveOutputDir(), "assets");
+      const result = await importAsset(args.url, {
+        outputDir,
+        name: args.name,
+        maxBytes: args.maxBytesMb ? Math.round(args.maxBytesMb * 1024 * 1024) : undefined,
+        timeoutSec: args.timeoutSec,
+        allowPrivate: args.allowPrivateUrl,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `✅ 素材已导入：${result.path}\n` +
+              `类型：${result.kind} · ${formatMB(result.sizeBytes)} · 可传给 assetPath`,
+          },
+          {
+            type: "resource_link",
+            uri: fileUri(result.path),
+            name: result.name,
+            mimeType: result.mimeType,
+            description: `外部素材导入为 ${result.kind}`,
+          },
+        ],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return toolError(`❌ 素材导入失败：${errorMessage(err)}`);
+    }
+  },
+);
+
+server.registerTool(
+  "publish_douyin",
+  {
+    title: "抖音发布包（人工确认优先）",
+    description:
+      "检查抖音创作者中心登录态，或使用现有发布包上传并可选点击发布。默认只检查登录；publish=false 不会点击发布按钮。",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      checkLogin: z.boolean().optional().describe("只检查登录态并截图，默认 true"),
+      packDir: z.string().optional().describe("发布包目录，必须包含 video.mp4、可选 cover.png、title.txt、desc.txt"),
+      publish: z.boolean().optional().describe("是否真的点击发布按钮，默认 false"),
+    },
+  },
+  async (args) => {
+    const checkLogin = args.checkLogin ?? !args.packDir;
+    let argv: string[];
+    try {
+      argv = buildDouyinPublishArgs({
+        packDir: args.packDir,
+        checkLogin,
+        publish: args.publish ?? false,
+      });
+    } catch (err) {
+      return toolError(`❌ 参数不合法：${errorMessage(err)}`);
+    }
+
+    if (!checkLogin && !(args.publish ?? false)) {
+      return {
+        content: [{
+          type: "text",
+          text:
+            "⚠️ 发布未执行：当前安全模式只允许检查登录，或在用户明确授权后设置 publish=true。\n" +
+            `待发布包：${path.resolve(args.packDir ?? "")}`,
+        }],
+        structuredContent: {
+          checkLogin: false,
+          publish: false,
+          packDir: path.resolve(args.packDir ?? ""),
+          dryRun: true,
+        },
+      };
+    }
+
+    const script = path.resolve("scripts/douyin-upload-web.mjs");
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      const child = spawn(process.execPath, [script, ...argv], {
+        cwd: process.cwd(),
+        windowsHide: true,
+      });
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => {
+        child.kill();
+        resolve({ code: null, stdout, stderr: `${stderr}\n发布脚本超时（10 分钟）` });
+      }, 10 * 60 * 1000);
+      child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+      child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code, stdout, stderr });
+      });
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        resolve({ code: null, stdout, stderr: err.message });
+      });
+    });
+
+    let payload: Record<string, unknown> | undefined;
+    try {
+      payload = JSON.parse(
+        stdoutJsonLine(result.stdout),
+      ) as Record<string, unknown>;
+    } catch {
+      /* 结果以文本形式保留 */
+    }
+
+    if (result.code !== 0) {
+      return toolError(
+        `❌ 抖音发布操作失败（exit ${result.code ?? "timeout"}）\n` +
+        (typeof payload?.error === "string" ? payload.error : result.stderr.slice(-3000)),
+      );
+    }
+    return {
+      content: [{
+        type: "text",
+        text:
+          `✅ 抖音发布脚本已返回\n${result.stdout.trim() || result.stderr.trim()}` +
+          (payload?.published ? "\n已点击发布按钮。" : ""),
+      }],
+      structuredContent: payload ?? {
+        ok: true,
+        stdout: result.stdout,
+      },
+    };
+  },
+);
+
+function stdoutJsonLine(stdout: string): string {
+  const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return lines.find((line) => line.startsWith("{")) ?? "";
+}
 
 server.registerTool(
   "cancel_render",
@@ -1878,9 +3081,10 @@ server.registerTool(
     annotations: { readOnlyHint: true, idempotentHint: true },
     inputSchema: {
       limit: z.number().int().min(1).max(100).optional().describe("最多返回条数，默认 20"),
+      includeParams: z.boolean().optional().describe("包含每个成片对应任务的原始参数与复刻 recipe，默认 false"),
     },
   },
-  async ({ limit }) => {
+  async ({ limit, includeParams }) => {
     const dir = resolveOutputDir();
     let entries;
     try {
@@ -1893,7 +3097,7 @@ server.registerTool(
     }
     const files = await Promise.all(
       entries
-        .filter((e) => e.isFile() && /\.(mp4|png|mov)$/i.test(e.name))
+        .filter((e) => e.isFile() && /\.(mp4|webm|png|jpg|jpeg|mov|mkv)$/i.test(e.name))
         .map(async (e) => {
           const full = path.join(dir, e.name);
           const stat = await fs.stat(full);
@@ -1902,6 +3106,26 @@ server.registerTool(
     );
     files.sort((a, b) => b.mtime - a.mtime);
     const picked = files.slice(0, limit ?? 20);
+
+    const assetRecords: Record<string, unknown>[] = [];
+    if (includeParams) {
+      try {
+        const entries = await fs.readdir(jobsDir(), { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+          try {
+            const data = JSON.parse(
+              await fs.readFile(path.join(jobsDir(), entry.name), "utf8"),
+            ) as Record<string, unknown>;
+            assetRecords.push(data);
+          } catch {
+            /* 损坏记录不影响文件列表 */
+          }
+        }
+      } catch {
+        /* jobs 目录不存在时仍返回文件列表 */
+      }
+    }
 
     if (picked.length === 0) {
       return { content: [{ type: "text", text: `输出目录还没有产物：${dir}` }] };
@@ -1919,6 +3143,36 @@ server.registerTool(
             .join("\n")}`,
         },
       ],
+      structuredContent: {
+        outputDir: dir,
+        assets: picked.map((file) => {
+          const record = assetRecords.find((item) => item.outputPath === file.full);
+          const params = record?.params && typeof record.params === "object"
+            ? record.params as Record<string, unknown>
+            : undefined;
+          const tool = record?.tool === "render_video" || record?.tool === "render_storyboard"
+            ? record.tool
+            : undefined;
+          return {
+            path: file.full,
+            name: file.name,
+            sizeBytes: file.size,
+            modifiedAt: new Date(file.mtime).toISOString(),
+            jobId: typeof record?.id === "string" ? record.id : undefined,
+            params,
+            rerenderRecipe: tool && params
+              ? {
+                  tool,
+                  params: Object.fromEntries(
+                    Object.entries(params).filter(
+                      ([key]) => key !== "idempotencyKey" && key !== "waitSec",
+                    ),
+                  ),
+                }
+              : undefined,
+          };
+        }),
+      },
     };
   },
 );
@@ -2065,6 +3319,56 @@ server.registerResource(
   }),
 );
 
+server.registerResource(
+  "mcp-app-preview",
+  new ResourceTemplate("ui://mcp-video/preview/{jobId}", {
+    list: undefined,
+  }),
+  {
+    title: "MCP App 成片预览",
+    description: "在支持 MCP Apps 的客户端对话里展示已完成成片的资源清单",
+    mimeType: "text/html;profile=mcp-app",
+  },
+  async (uri, variables) => {
+    const jobIdValue = variables.jobId;
+    const jobId = Array.isArray(jobIdValue) ? jobIdValue[0] : jobIdValue;
+    if (!jobId || !/^[A-Za-z0-9_-]+$/.test(jobId)) {
+      return {
+        contents: [{
+          uri: uri.href,
+          mimeType: "text/html;profile=mcp-app",
+          text: previewAppPage("无效任务", []),
+        }],
+      };
+    }
+    const job = jobs.get(jobId) ?? (await loadJobFromDisk(jobId));
+    if (!job || job.status !== "done") {
+      return {
+        contents: [{
+          uri: uri.href,
+          mimeType: "text/html;profile=mcp-app",
+          text: previewAppPage(jobId, []),
+        }],
+      };
+    }
+    const paths = job.outputPaths?.length ? job.outputPaths : [job.outputPath];
+    const assets: PreviewAsset[] = paths
+      .filter((filePath) => filePath && fsSync.existsSync(filePath))
+      .map((filePath) => ({
+        name: path.basename(filePath),
+        path: filePath,
+        mimeType: previewMimeType(filePath),
+      }));
+    return {
+      contents: [{
+        uri: uri.href,
+        mimeType: "text/html;profile=mcp-app",
+        text: previewAppPage(jobId, assets),
+      }],
+    };
+  },
+);
+
 /* -------------------------------- 提示词模板 -------------------------------- */
 /* 客户端里输入 / 就能看到这些模板，避免每次手写调用参数 */
 
@@ -2146,6 +3450,67 @@ server.registerPrompt(
 );
 
 server.registerPrompt(
+  "render_template",
+  {
+    title: "结构化视频模板",
+    description: "把标题卡、新闻卡、倒计时、图表或名言生成成可直接渲染的内联 HTML。",
+    argsSchema: {
+      template: z.enum(TEMPLATE_TYPES).describe("模板类型"),
+      title: z.string().describe("主标题；倒计时模板传秒数数字"),
+      subtitle: z.string().optional().describe("副标题、来源或作者"),
+      items: z.string().optional().describe("新闻条目或图表标签；支持逗号分隔或 JSON 字符串数组"),
+      accent: z.string().optional().describe("强调色，十六进制颜色"),
+      durationSec: z.string().optional().describe("成片时长（秒），默认 6"),
+      size: z.enum(["vertical", "square", "landscape", "portrait"]).optional().describe("画布比例"),
+    },
+  },
+  (args) => {
+    const parsedDuration = Number(args.durationSec);
+    const durationSec = args.durationSec && Number.isFinite(parsedDuration)
+      ? Math.min(180, Math.max(0.2, parsedDuration))
+      : 6;
+    const size = args.size ?? "vertical";
+    let templateItems: string[] | undefined;
+    if (args.items) {
+      try {
+        const parsed = JSON.parse(args.items) as unknown;
+        templateItems = Array.isArray(parsed)
+          ? parsed.filter((item): item is string => typeof item === "string")
+          : args.items.split(/[,，]/).map((item) => item.trim()).filter(Boolean);
+      } catch {
+        templateItems = args.items.split(/[,，]/).map((item) => item.trim()).filter(Boolean);
+      }
+    }
+    const html = renderTemplateHtml({
+      template: args.template,
+      title: args.title,
+      subtitle: args.subtitle,
+      items: templateItems,
+      accent: args.accent,
+      durationSec,
+      size,
+    });
+    return {
+      messages: [{
+        role: "user",
+        content: {
+          type: "text",
+          text: [
+            `用下面已生成的结构化模板渲染 ${durationSec} 秒视频：`,
+            `先用 render_still 传这个 html 和 size=${size} 预览构图；用户确认后再调用 render_video。`,
+            "",
+            "HTML：",
+            "```html",
+            html,
+            "```",
+          ].join("\n"),
+        },
+      }],
+    };
+  },
+);
+
+server.registerPrompt(
   "quick_motion_html",
   {
     title: "不改项目，用内联 HTML 快速出动画片",
@@ -2176,8 +3541,313 @@ server.registerPrompt(
   }),
 );
 
+async function readJsonBody(req: IncomingMessage, maxBytes = 10 * 1024 * 1024): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.length;
+    if (size > maxBytes) throw new Error("请求体超过 10 MB");
+    chunks.push(buffer);
+  }
+  if (chunks.length === 0) return undefined;
+  const body = Buffer.concat(chunks).toString("utf8");
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Error("请求体不是合法 JSON");
+  }
+}
+
+async function startHttpServer(args: {
+  host: string;
+  port: number;
+  token: string;
+  allowedHosts: string[];
+  allowedOrigins: string[];
+  rateLimitMax: number;
+  rateLimitWindowMs: number;
+}): Promise<void> {
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: randomUUID,
+  });
+  await server.connect(transport);
+  const rateBuckets = new Map<string, RateLimitBucket>();
+
+  const httpServer = http.createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const cors = corsHeaders(
+        typeof req.headers.origin === "string" ? req.headers.origin : undefined,
+        args.allowedOrigins,
+      );
+
+      if (!hostAllowed(req.headers.host, args.allowedHosts)) {
+        res.writeHead(403, { "content-type": "application/json", ...cors });
+        res.end(JSON.stringify({ error: "Forbidden host" }));
+        return;
+      }
+      if (
+        req.headers.origin &&
+        !originAllowed(
+          typeof req.headers.origin === "string" ? req.headers.origin : undefined,
+          args.allowedOrigins,
+        )
+      ) {
+        res.writeHead(403, { "content-type": "application/json", ...cors });
+        res.end(JSON.stringify({ error: "Forbidden origin" }));
+        return;
+      }
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, cors);
+        res.end();
+        return;
+      }
+      if (url.pathname === "/health") {
+        res.writeHead(200, { "content-type": "application/json", ...cors });
+        res.end(JSON.stringify({ ok: true, name: "mcp-video", version: VERSION }));
+        return;
+      }
+      if (!url.pathname.startsWith("/mcp") && !url.pathname.startsWith("/preview/") && !url.pathname.startsWith("/assets/")) {
+        res.writeHead(404, { "content-type": "application/json", ...cors });
+        res.end(JSON.stringify({ error: "Not found" }));
+        return;
+      }
+      const clientKey = req.socket.remoteAddress ?? "unknown";
+      if (
+        !rateLimitAllowed(
+          rateBuckets,
+          clientKey,
+          args.rateLimitMax,
+          args.rateLimitWindowMs,
+        )
+      ) {
+        res.writeHead(429, {
+          "content-type": "application/json",
+          "retry-after": String(Math.ceil(args.rateLimitWindowMs / 1000)),
+          ...cors,
+        });
+        res.end(JSON.stringify({
+          error: "Too many requests",
+          limit: args.rateLimitMax,
+          windowMs: args.rateLimitWindowMs,
+        }));
+        return;
+      }
+      if (!bearerAuthorized(req.headers.authorization, args.token)) {
+        res.writeHead(401, {
+          "content-type": "application/json",
+          "www-authenticate": "Bearer",
+          ...cors,
+        });
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+
+      if (url.pathname.startsWith("/preview/")) {
+        if (req.method !== "GET") {
+          res.writeHead(405, { allow: "GET" });
+          res.end();
+          return;
+        }
+        const jobId = decodeURIComponent(url.pathname.slice("/preview/".length));
+        if (!/^[A-Za-z0-9_-]+$/.test(jobId)) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Invalid job id" }));
+          return;
+        }
+        const job = jobs.get(jobId) ?? (await loadJobFromDisk(jobId));
+        if (!job || job.status !== "done") {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Asset not ready" }));
+          return;
+        }
+        const paths = job.outputPaths?.length ? job.outputPaths : [job.outputPath];
+        const assets: PreviewAsset[] = paths
+          .filter((filePath) => filePath && fsSync.existsSync(filePath))
+          .map((filePath) => ({
+            name: path.basename(filePath),
+            path: filePath,
+            mimeType: previewMimeType(filePath),
+          }));
+        if (assets.length === 0) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Asset file missing" }));
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          ...cors,
+        });
+        res.end(previewPage(jobId, assets));
+        return;
+      }
+
+      if (url.pathname.startsWith("/assets/")) {
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          res.writeHead(405, { allow: "GET, HEAD" });
+          res.end();
+          return;
+        }
+        const rest = url.pathname.slice("/assets/".length);
+        const slash = rest.indexOf("/");
+        if (slash <= 0) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Invalid asset url" }));
+          return;
+        }
+        const jobId = decodeURIComponent(rest.slice(0, slash));
+        const name = decodeURIComponent(rest.slice(slash + 1));
+        if (!/^[A-Za-z0-9_-]+$/.test(jobId) || !name || name.includes("/") || name.includes("\\")) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Invalid asset url" }));
+          return;
+        }
+        const job = jobs.get(jobId) ?? (await loadJobFromDisk(jobId));
+        if (!job || job.status !== "done") {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Asset not ready" }));
+          return;
+        }
+        const paths = job.outputPaths?.length ? job.outputPaths : [job.outputPath];
+        const filePath = paths.find((item) => path.basename(item) === name);
+        if (!filePath || !fsSync.existsSync(filePath)) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Asset file missing" }));
+          return;
+        }
+
+        const stat = fsSync.statSync(filePath);
+        const mimeType = previewMimeType(filePath);
+        const range = req.headers.range;
+        if (range && /^bytes=\d*-\d*$/.test(range)) {
+          const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+          const start = match?.[1] ? Number(match[1]) : 0;
+          const end = match?.[2] ? Number(match[2]) : stat.size - 1;
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || end >= stat.size) {
+            res.writeHead(416, { "content-range": `bytes */${stat.size}` });
+            res.end();
+            return;
+          }
+          res.writeHead(206, {
+            "content-type": mimeType,
+            "content-length": end - start + 1,
+            "accept-ranges": "bytes",
+            "content-range": `bytes ${start}-${end}/${stat.size}`,
+            "cache-control": "private, no-store",
+            ...cors,
+          });
+          if (req.method === "HEAD") res.end();
+          else fsSync.createReadStream(filePath, { start, end }).pipe(res);
+          return;
+        }
+
+        res.writeHead(200, {
+          "content-type": mimeType,
+          "content-length": stat.size,
+          "accept-ranges": "bytes",
+          "cache-control": "private, no-store",
+          ...cors,
+        });
+        if (req.method === "HEAD") res.end();
+        else fsSync.createReadStream(filePath).pipe(res);
+        return;
+      }
+
+      if (url.pathname !== "/mcp") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Not found" }));
+        return;
+      }
+
+      try {
+        let parsedBody: unknown = undefined;
+        if (req.method === "POST") parsedBody = await readJsonBody(req);
+        await transport.handleRequest(req, res, parsedBody);
+      } catch (err) {
+        if (!res.headersSent) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            error: { code: -32700, message: errorMessage(err) },
+            id: null,
+          }));
+        }
+      }
+    })().catch((err) => {
+      console.error("[mcp-video] HTTP 请求处理失败：", err);
+      if (!res.headersSent) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Internal server error" }));
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(args.port, args.host, () => {
+      httpServer.off("error", reject);
+      resolve();
+    });
+  });
+
+  console.error(
+    `[mcp-video] v${VERSION} 已就绪（Streamable HTTP http://${args.host}:${args.port}/mcp）`,
+  );
+
+  const shutdown = async () => {
+    await transport.close();
+    await server.close();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+  };
+  process.once("SIGINT", () => void shutdown().finally(() => process.exit(0)));
+  process.once("SIGTERM", () => void shutdown().finally(() => process.exit(0)));
+}
+
 async function main() {
   const sub = process.argv[2];
+  if (sub === "--http") {
+    const argv = process.argv.slice(3);
+    const flag = (name: string) => {
+      const i = argv.indexOf(`--${name}`);
+      return i === -1 ? undefined : argv[i + 1];
+    };
+    const portValue = Number(flag("port") ?? process.env.VIDEO_MCP_HTTP_PORT ?? "3001");
+    const port = Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535
+      ? portValue
+      : 3001;
+    const host = flag("host") ?? process.env.VIDEO_MCP_HTTP_HOST ?? "127.0.0.1";
+    const token = flag("token") ?? process.env.VIDEO_MCP_HTTP_TOKEN;
+    const allowedHosts = parseCsvList(process.env.VIDEO_MCP_HTTP_ALLOWED_HOSTS);
+    const allowedOrigins = parseCsvList(process.env.VIDEO_MCP_HTTP_ALLOWED_ORIGINS);
+    const rateLimitMax = positiveNumberEnv(
+      process.env.VIDEO_MCP_HTTP_RATE_LIMIT,
+      120,
+    );
+    const rateLimitWindowMs = positiveNumberEnv(
+      process.env.VIDEO_MCP_HTTP_RATE_WINDOW_MS,
+      60_000,
+    );
+    if (!token || token.length < 16) {
+      console.error(
+        "[mcp-video] HTTP 模式必须提供至少 16 位令牌：用 --token 或环境变量 VIDEO_MCP_HTTP_TOKEN。",
+      );
+      process.exitCode = 1;
+      return;
+    }
+    await pruneJobRecords();
+    await startHttpServer({
+      host,
+      port,
+      token,
+      allowedHosts,
+      allowedOrigins,
+      rateLimitMax,
+      rateLimitWindowMs,
+    });
+    return;
+  }
   if (sub === "clean") {
     const argv = process.argv.slice(3);
     const flag = (name: string) => {
@@ -2226,6 +3896,7 @@ async function main() {
         "",
         "用法：",
         "  node dist/index.js                （stdio 传输，供 Claude Code / Cursor 调用）",
+        "  node dist/index.js --http --port 3001 --host 127.0.0.1 --token <16位以上令牌>",
         "  node dist/index.js render --page /render/demo --duration auto --name demo",
         "  node dist/index.js still  --page /render/demo --at 2 --name cover",
         "  node dist/index.js poster --video renders/demo.mp4 --at 3 --format jpg --name cover",
@@ -2234,7 +3905,7 @@ async function main() {
         "  node dist/index.js clean --dry-run    （清理配额演练：先看会删什么）",
         "  node dist/index.js clean              （按 配额/保留天数 真删，保底留最新 10 个）",
         "",
-        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --sizes(vertical,square,landscape 逗号分隔，多比例一次出) --transparent(透明底 webm) --name --out-dir --crf --audio --volume --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --shards --subtitles --subtitle-font --wait-selector --workers --keep-frames",
+        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --sizes(vertical,square,landscape 逗号分隔，多比例一次出) --transparent(透明底) --transparent-format(webm/hevc；hevc 未验证会拒绝) --name --out-dir --crf --audio --volume --audio-tracks('[{\"path\":\"...\",\"atSec\":2.5,\"volume\":0.8}]') --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --shards --subtitles --subtitle-font --compliance-label(AI生成内容) --wait-selector --workers --keep-frames --dry-run --budget-bytes --budget-seconds",
         "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",
         "命令行的 clean 参数：--dry-run --quota-gb --days --keep-latest --json",
         "",

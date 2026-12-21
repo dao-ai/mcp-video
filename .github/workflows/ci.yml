@@ -42,3 +42,75 @@ jobs:
 
       - name: 提示词模板冒烟
         run: npm run prompts
+
+  e2e-render:
+    name: 真实浏览器渲染（Ubuntu）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装 Chrome 与 ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y google-chrome-stable ffmpeg
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 编译
+        run: npm run build
+
+      - name: 真正渲染并验收产物
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: npm run e2e:ci
+
+      - name: 上传失败产物
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-e2e-artifacts
+          path: |
+            renders/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  docker:
+    name: Docker 镜像与健康检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 构建镜像
+        run: docker build -t mcp-video:ci .
+
+      - name: 启动容器
+        run: |
+          docker run -d --name mcp-video-ci \
+            -p 3013:3001 \
+            -e VIDEO_MCP_HTTP_TOKEN=ci-docker-token-123456 \
+            mcp-video:ci
+
+      - name: 等待健康检查
+        run: |
+          for i in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:3013/health >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          docker logs mcp-video-ci
+          exit 1
+
+      - name: 校验 MCP 鉴权拒绝
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"docker-smoke","version":"1"}}}' \
+            http://127.0.0.1:3013/mcp)
+          test "$code" = "401"

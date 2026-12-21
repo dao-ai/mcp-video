@@ -108,4 +108,35 @@ describe("buildAudioGraph", () => {
     assert.ok(g.includes("[4:a]"));
     assert.ok(!g.includes("[1:a]"));
   });
+
+  it("附加音轨按绝对秒延迟并按片长补齐", () => {
+    const g = buildAudioGraph({
+      tracks: [{ index: 3, atSec: 2.5, volume: 0.6, fadeInSec: 0.2, fadeOutSec: 0.5 }],
+      durationSec: 8,
+      loudnormLufs: false,
+      fadeInSec: 0,
+      fadeOutSec: 0,
+    });
+    assert.ok(g);
+    assert.ok(g.includes("[3:a]"));
+    assert.ok(g.includes("adelay=2500|2500"));
+    assert.ok(g.includes("volume=0.6"));
+    assert.ok(g.includes("afade=t=in:st=2.5:d=0.2"));
+    assert.ok(g.includes("apad=whole_dur=8"));
+    assert.ok(g.includes("atrim=duration=8"));
+  });
+
+  it("附加音轨与旁白可一起混音", () => {
+    const g = buildAudioGraph({
+      voice: true,
+      tracks: [{ index: 4, atSec: 3 }],
+      loudnormLufs: false,
+      fadeInSec: 0,
+      fadeOutSec: 0,
+    });
+    assert.ok(g);
+    assert.ok(g.includes("[1:a]"));
+    assert.ok(g.includes("[4:a]"));
+    assert.ok(g.includes("amix=inputs=2:duration=longest:normalize=0"));
+  });
 });
