@@ -146,5 +146,55 @@ if (rerenderJobId) {
   console.log("✅ 资产复刻预估通过");
 }
 
+// MCP Task 进程内渲染冒烟：验证 render_video_task 不再 spawn dist/index.js 子进程。
+// 旧实现在 cwd 下缺 dist 时会失败；新实现直接进程内复用渲染核心。
+const taskStream = client.experimental.tasks.callToolStream(
+  {
+    name: "render_video_task",
+    arguments: {
+      html,
+      durationSec: 1,
+      fps: 12,
+      size: "square",
+      name: "ci-task",
+      idempotencyKey: `ci-task-${Date.now()}`,
+    },
+  },
+  undefined,
+  { timeout: 180_000 },
+);
+let taskCreated = false;
+let taskResult = null;
+for await (const message of taskStream) {
+  if (message.type === "taskCreated") {
+    taskCreated = true;
+    if (message.task?.status !== "working" && message.task?.status !== "input_required") {
+      fail(`taskCreated 状态异常：${message.task?.status}`);
+    }
+  } else if (message.type === "result") {
+    taskResult = message.result;
+  } else if (message.type === "error") {
+    fail(`MCP Task 返回错误：${message.error?.message ?? "unknown"}`);
+  }
+}
+if (!taskCreated) fail("render_video_task 没有创建 MCP Task");
+if (!taskResult) fail("render_video_task 没有返回最终结果");
+if (taskResult.isError) fail(`render_video_task 结果失败：${taskResult.content?.[0]?.text ?? ""}`);
+const taskText = taskResult.content?.[0]?.text ?? "";
+if (!/已完成/.test(taskText)) fail(`render_video_task 未完成渲染：${taskText}`);
+// 逐行找绝对路径（Windows 反斜杠 / POSIX 正斜杠都支持），比整段正则更稳
+const taskFile = taskText
+  .split("\n")
+  .map((line) => line.trim())
+  .find(
+    (line) =>
+      (/^[A-Za-z]:[\\/]/.test(line) || line.startsWith("/")) &&
+      line.endsWith(".mp4") &&
+      fs.existsSync(line),
+  );
+if (!taskFile) fail(`render_video_task 成片不存在，回执：${taskText}`);
+fs.rmSync(taskFile, { force: true });
+console.log("✅ MCP Task 进程内渲染通过");
+
 fs.rmSync(file, { force: true });
 await client.close();
