@@ -8,7 +8,107 @@ import {
   planSizeTargets,
   SIZE_PRESETS,
   TRANSITION_TYPES,
+  TRANSPARENT_FORMATS,
+  resolveTransparentFormat,
 } from "../src/render.js";
+import { idempotencyIdentity } from "../src/idempotency.js";
+import { bearerAuthorized, bearerToken } from "../src/http.js";
+import { estimateRender, resolveBudget } from "../src/estimate.js";
+import { getSetupGuide } from "../src/doctor.js";
+
+describe("HTTP 主机与来源白名单", () => {
+  it("CSV 环境变量解析为去空白列表", () => {
+    assert.deepEqual(parseCsvList("localhost, example.com"), ["localhost", "example.com"]);
+  });
+
+  it("主机白名单精确匹配带端口的 Host", () => {
+    assert.equal(hostAllowed("localhost:3001", ["localhost"]), true);
+    assert.equal(hostAllowed("evil.example", ["localhost"]), false);
+  });
+
+  it("来源白名单拒绝未授权 Origin", () => {
+    assert.equal(originAllowed("https://app.example", ["https://app.example"]), true);
+    assert.equal(originAllowed("https://evil.example", ["https://app.example"]), false);
+    assert.equal(originAllowed(undefined, []), true);
+  });
+
+  it("CORS 响应只为授权来源生成头", () => {
+    assert.deepEqual(corsHeaders("https://evil.example", ["https://app.example"]), {});
+    assert.equal(
+      corsHeaders("https://app.example", ["https://app.example"])["access-control-allow-origin"],
+      "https://app.example",
+    );
+  });
+});
+import { corsHeaders, hostAllowed, originAllowed, parseCsvList } from "../src/http.js";
+
+describe("生成式适配器响应", () => {
+  it("识别顶层和 data 内的任务 id", () => {
+    assert.equal(extractTaskId({ taskId: "task-1" }), "task-1");
+    assert.equal(extractTaskId({ data: { job_id: "job-2" } }), "job-2");
+  });
+
+  it("归一化完成、失败和运行状态", () => {
+    assert.equal(normalizeStatus({ status: "succeeded", output: ["https://example.com/a.mp4"] }).status, "done");
+    assert.equal(normalizeStatus({ status: "failed", message: "quota" }).status, "error");
+    assert.equal(normalizeStatus({ status: "running" }).status, "running");
+  });
+});
+import { extractTaskId, normalizeStatus } from "../src/generator.js";
+
+describe("平台合规标识", () => {
+  it("转义 drawtext 文本中的特殊字符", () => {
+    assert.equal(escapeDrawtextText("AI:生成%内容"), "AI\\:生成\\%内容");
+  });
+
+  it("生成右下角水印滤镜", () => {
+    const filter = complianceDrawtextFilter("AI生成内容");
+    assert.match(filter, /drawtext=text='AI生成内容'/);
+    assert.match(filter, /x=w-tw-24:y=h-th-24/);
+  });
+
+  it("生成来源清晰的 JSON provenance", () => {
+    const manifest = buildComplianceManifest(
+      "D:\\renders\\demo.mp4",
+      {
+        aiGenerated: true,
+        labelText: "AI生成内容",
+        sourcePlatform: "即梦",
+        model: "seedream",
+      },
+      { jobId: "r123" },
+    );
+    assert.equal(manifest.aiGenerated, true);
+    assert.equal(manifest.sourcePlatform, "即梦");
+    assert.equal(manifest.jobId, "r123");
+  });
+});
+import {
+  buildComplianceManifest,
+  complianceDrawtextFilter,
+  escapeDrawtextText,
+} from "../src/compliance.js";
+
+describe("跨平台环境修复指南", () => {
+  it("Windows 返回 winget/choco 命令", () => {
+    const guide = getSetupGuide("win32");
+    assert.equal(guide.platform, "win32");
+    assert.ok(guide.browser.some((line) => line.includes("winget")));
+    assert.ok(guide.ffmpeg.some((line) => line.includes("winget") || line.includes("choco")));
+  });
+
+  it("macOS 返回 brew 命令", () => {
+    const guide = getSetupGuide("darwin");
+    assert.ok(guide.browser.every((line) => line.includes("brew")));
+    assert.ok(guide.ffmpeg[0].includes("brew"));
+  });
+
+  it("Linux 返回 apt 或发行版包提示", () => {
+    const guide = getSetupGuide("linux");
+    assert.ok(guide.browser.some((line) => line.includes("apt")));
+    assert.ok(guide.ffmpeg[0].includes("apt"));
+  });
+});
 
 describe("slugify", () => {
   it("空格与路径非法字符换成短横线", () => {
@@ -24,6 +124,71 @@ describe("slugify", () => {
   it("清洗后为空时给一个带时间戳的兜底名", () => {
     const name = slugify("***");
     assert.match(name, /^video-\d+$/);
+  });
+});
+
+describe("渲染预算预估", () => {
+  it("按时长、帧率和份数估算帧数与磁盘", () => {
+    const estimate = estimateRender({
+      width: 1080,
+      height: 1920,
+      durationSec: 10,
+      fps: 30,
+      copies: 2,
+      keepFrames: false,
+    });
+    assert.equal(estimate.frames, 600);
+    assert.ok(estimate.estimatedOutputBytes > 0);
+    assert.ok(estimate.estimatedTempBytes > 0);
+    assert.equal(
+      estimate.estimatedDiskBytes,
+      estimate.estimatedOutputBytes + estimate.estimatedFrameBytes + estimate.estimatedTempBytes,
+    );
+  });
+
+  it("透明和保留帧会提高预估占用", () => {
+    const normal = estimateRender({ width: 1080, height: 1920, durationSec: 5, fps: 30 });
+    const transparentKeep = estimateRender({
+      width: 1080,
+      height: 1920,
+      durationSec: 5,
+      fps: 30,
+      transparent: true,
+      keepFrames: true,
+    });
+    assert.ok(transparentKeep.estimatedDiskBytes > normal.estimatedDiskBytes);
+  });
+
+  it("耗时随分辨率升高而增加（高分辨率不再被低估）", () => {
+    const small = estimateRender({ width: 640, height: 360, durationSec: 10, fps: 30 });
+    const full = estimateRender({ width: 1920, height: 1080, durationSec: 10, fps: 30 });
+    const uhd = estimateRender({ width: 3840, height: 2160, durationSec: 10, fps: 30 });
+    assert.ok(small.estimatedSeconds < full.estimatedSeconds);
+    assert.ok(full.estimatedSeconds < uhd.estimatedSeconds);
+    // 4K 像素是 1080p 的 4 倍，耗时也应按约 4 倍放大（允许 ceil 取整误差）
+    assert.ok(uhd.estimatedSeconds >= full.estimatedSeconds * 3.9);
+  });
+
+  it("1080p 基准耗时含 1.5 安全系数", () => {
+    // 10 秒 × 30fps = 300 帧，1080p 基准 0.09 秒/帧 × 1.5 = 40.5 → 41 秒
+    const estimate = estimateRender({ width: 1920, height: 1080, durationSec: 10, fps: 30 });
+    assert.equal(estimate.estimatedSeconds, 41);
+  });
+
+  it("非法尺寸不会让耗时估算为 0", () => {
+    const estimate = estimateRender({ width: 0, height: 0, durationSec: 10, fps: 30 });
+    assert.ok(estimate.estimatedSeconds > 0);
+  });
+
+  it("环境预算只接受非负有限值", () => {
+    assert.deepEqual(resolveBudget({} as NodeJS.ProcessEnv), { maxBytes: 0, maxSeconds: 0 });
+    assert.deepEqual(
+      resolveBudget({
+        VIDEO_MCP_BUDGET_BYTES: "100",
+        VIDEO_MCP_BUDGET_SECONDS: "20",
+      } as NodeJS.ProcessEnv),
+      { maxBytes: 100, maxSeconds: 20 },
+    );
   });
 });
 
@@ -81,6 +246,63 @@ describe("转场类型", () => {
       assert.ok((TRANSITION_TYPES as readonly string[]).includes(name), `缺少 ${name}`);
     }
     assert.equal(new Set(TRANSITION_TYPES).size, TRANSITION_TYPES.length);
+  });
+});
+
+describe("透明底格式", () => {
+  it("默认选择 VP9 WebM，并列出 HEVC 选项供显式拒绝", () => {
+    assert.equal(resolveTransparentFormat(undefined), "webm");
+    assert.equal(resolveTransparentFormat("webm"), "webm");
+    assert.equal(resolveTransparentFormat("hevc"), "hevc");
+    assert.deepEqual(TRANSPARENT_FORMATS, ["webm", "hevc"]);
+  });
+});
+
+describe("HTTP Bearer 鉴权", () => {
+  it("只接受 Bearer 格式并取出令牌", () => {
+    assert.equal(bearerToken("Bearer secret-token"), "secret-token");
+    assert.equal(bearerToken("Basic secret-token"), undefined);
+  });
+
+  it("同值通过、错值或长度不一致拒绝", () => {
+    assert.equal(bearerAuthorized("Bearer 1234567890123456", "1234567890123456"), true);
+    assert.equal(bearerAuthorized("Bearer wrong", "1234567890123456"), false);
+    assert.equal(bearerAuthorized(undefined, "1234567890123456"), false);
+  });
+});
+
+describe("幂等任务键", () => {
+  it("显式键稳定，忽略 waitSec 和键字段", () => {
+    const first = idempotencyIdentity(
+      "render_video",
+      { page: "/demo", durationSec: 6, waitSec: 40, idempotencyKey: "retry-1" },
+      undefined,
+    );
+    const retry = idempotencyIdentity(
+      "render_video",
+      { page: "/demo", durationSec: 6, waitSec: 120, idempotencyKey: "retry-1" },
+      undefined,
+    );
+    assert.ok(first);
+    assert.ok(retry);
+    assert.equal(first.hash, retry.hash);
+    assert.equal(first.fingerprint, retry.fingerprint);
+  });
+
+  it("参数变化会改变指纹，工具和请求 id 会隔离键空间", () => {
+    const original = idempotencyIdentity("render_video", { page: "/demo", durationSec: 6, idempotencyKey: "same" }, undefined);
+    const changed = idempotencyIdentity("render_video", { page: "/other", durationSec: 6, idempotencyKey: "same" }, undefined);
+    const storyboard = idempotencyIdentity("render_storyboard", { page: "/demo", durationSec: 6, idempotencyKey: "same" }, undefined);
+    assert.ok(original);
+    assert.ok(changed);
+    assert.ok(storyboard);
+    assert.notEqual(original.fingerprint, changed.fingerprint);
+    assert.notEqual(original.hash, storyboard.hash);
+  });
+
+  it("未提供显式键时使用 MCP 请求 id", () => {
+    const result = idempotencyIdentity("render_video", { page: "/demo" }, { requestId: 42 });
+    assert.ok(result);
   });
 });
 

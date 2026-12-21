@@ -8,7 +8,22 @@
  * 视频恒为第 0 路，旁白第 1 路，BGM 第 2 路（没有旁白时 BGM 占第 1 路）。
  */
 
+export interface AudioTrackMix {
+  /** ffmpeg 输入索引（视频恒为 0） */
+  index: number;
+  /** 从片头第几秒开始播放 */
+  atSec: number;
+  /** 线性增益，默认 1 */
+  volume?: number;
+  /** 本轨淡入秒数，默认 0 */
+  fadeInSec?: number;
+  /** 本轨淡出秒数，默认 0 */
+  fadeOutSec?: number;
+}
+
 export interface AudioMixOptions {
+  /** 附加音轨，按绝对片内时间定位 */
+  tracks?: AudioTrackMix[];
   /** 有旁白/人声音轨输入 */
   voice?: boolean;
   /** 有 BGM 输入（调用方负责 -stream_loop -1 铺满） */
@@ -58,7 +73,8 @@ function num(n: number): string {
 export function buildAudioGraph(opts: AudioMixOptions): string | undefined {
   const hasVoice = opts.voice === true;
   const hasBgm = opts.bgm === true;
-  if (!hasVoice && !hasBgm) return undefined;
+  const hasTracks = (opts.tracks?.length ?? 0) > 0;
+  if (!hasVoice && !hasBgm && !hasTracks) return undefined;
 
   const voiceIndex = opts.voiceIndex ?? 1;
   const bgmIndex = opts.bgmIndex ?? (hasVoice ? 2 : 1);
@@ -76,6 +92,28 @@ export function buildAudioGraph(opts: AudioMixOptions): string | undefined {
   if (hasBgm) {
     parts.push(`[${bgmIndex}:a]${FMT},volume=${num(bgmVolume)}[bgm]`);
     bgmLabel = "bgm";
+  }
+
+  const trackLabels: string[] = [];
+  for (let i = 0; i < (opts.tracks?.length ?? 0); i += 1) {
+    const track = opts.tracks?.[i];
+    if (!track) continue;
+    const atSec = Math.max(0, track.atSec);
+    const volume = track.volume ?? 1;
+    const label = `track${i}`;
+    const ms = Math.round(atSec * 1000);
+    let chain = `[${track.index}:a]${FMT},volume=${num(volume)},adelay=${ms}|${ms},asetpts=PTS-STARTPTS`;
+    const fadeIn = Math.max(0, track.fadeInSec ?? 0);
+    const fadeOut = Math.max(0, track.fadeOutSec ?? 0);
+    if (fadeIn > 0) chain += `,afade=t=in:st=${num(atSec)}:d=${num(fadeIn)}`;
+    if (fadeOut > 0 && opts.durationSec !== undefined) {
+      const trackEnd = atSec + fadeOut;
+      if (trackEnd <= opts.durationSec) {
+        chain += `,afade=t=out:st=${num(Math.max(atSec, opts.durationSec - fadeOut))}:d=${num(fadeOut)}`;
+      }
+    }
+    parts.push(`${chain}[${label}]`);
+    trackLabels.push(label);
   }
 
   let mixLabel: string;
@@ -98,6 +136,21 @@ export function buildAudioGraph(opts: AudioMixOptions): string | undefined {
     mixLabel = voiceLabel ?? bgmLabel ?? "mixed";
   }
 
+  if (trackLabels.length > 0) {
+    const inputs: string[] = [];
+    if (hasVoice || hasBgm) inputs.push(mixLabel);
+    inputs.push(...trackLabels);
+    if (inputs.length === 1) {
+      mixLabel = inputs[0];
+    } else {
+      parts.push(
+        inputs.map((label) => `[${label}]`).join("") +
+          `amix=inputs=${inputs.length}:duration=longest:normalize=0[mixedTracks]`,
+      );
+      mixLabel = "mixedTracks";
+    }
+  }
+
   const tail: string[] = [];
   const fadeIn = opts.fadeInSec ?? AUDIO_DEFAULTS.fadeInSec;
   if (fadeIn > 0) tail.push(`afade=t=in:st=0:d=${num(fadeIn)}`);
@@ -108,6 +161,12 @@ export function buildAudioGraph(opts: AudioMixOptions): string | undefined {
     const dur = Math.min(fadeOut, opts.durationSec);
     const start = Math.max(0, opts.durationSec - dur);
     tail.push(`afade=t=out:st=${num(start)}:d=${num(dur)}`);
+  }
+
+  if ((opts.tracks?.length ?? 0) > 0 && opts.durationSec !== undefined && opts.durationSec > 0) {
+    tail.push(
+      `apad=whole_dur=${num(opts.durationSec)},atrim=duration=${num(opts.durationSec)}`,
+    );
   }
 
   const lufs = opts.loudnormLufs ?? AUDIO_DEFAULTS.loudnormLufs;

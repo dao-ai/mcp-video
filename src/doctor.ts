@@ -25,8 +25,66 @@ export interface Check {
 export interface DoctorReport {
   version: string;
   platform: string;
+  setup: SetupGuide;
   checks: Check[];
   summary: { ok: number; warn: number; fail: number };
+}
+
+export interface SetupGuide {
+  platform: "win32" | "darwin" | "linux" | "other";
+  browser: string[];
+  ffmpeg: string[];
+  ffprobe: string[];
+  node: string[];
+}
+
+export function getSetupGuide(platform = process.platform): SetupGuide {
+  if (platform === "win32") {
+    return {
+      platform: "win32",
+      browser: [
+        "winget install --id Google.Chrome",
+        "或者安装 Microsoft Edge：winget install --id Microsoft.Edge",
+      ],
+      ffmpeg: [
+        "winget install --id Gyan.FFmpeg",
+        "或者 choco install ffmpeg",
+      ],
+      ffprobe: ["ffprobe 随完整版 FFmpeg/Gyan 包一起安装"],
+      node: ["winget install --id OpenJS.NodeJS.LTS"],
+    };
+  }
+  if (platform === "darwin") {
+    return {
+      platform: "darwin",
+      browser: [
+        "brew install --cask google-chrome",
+        "或者 brew install --cask microsoft-edge",
+      ],
+      ffmpeg: ["brew install ffmpeg"],
+      ffprobe: ["ffprobe 随 brew ffmpeg 包一起安装"],
+      node: ["brew install node@20"],
+    };
+  }
+  if (platform === "linux") {
+    return {
+      platform: "linux",
+      browser: [
+        "Ubuntu/Debian：sudo apt-get install -y chromium-browser",
+        "也可安装 Google Chrome；或设置 CHROME_PATH 指向 chromium",
+      ],
+      ffmpeg: ["Ubuntu/Debian：sudo apt-get install -y ffmpeg"],
+      ffprobe: ["ffprobe 随 apt ffmpeg 包一起安装"],
+      node: ["使用 Node 20+：nvm install 20 或发行版对应包"],
+    };
+  }
+  return {
+    platform: "other",
+    browser: ["安装 Chrome 或 Chromium，并用 CHROME_PATH 指向可执行文件"],
+    ffmpeg: ["安装 ffmpeg，并确保它在 PATH 或用 FFMPEG_PATH 指向"],
+    ffprobe: ["可选：安装 ffprobe；本服务无需它才能出片"],
+    node: ["安装 Node.js 20 或更高版本"],
+  };
 }
 
 interface RunResult {
@@ -124,11 +182,12 @@ function checkBrowser(): Check {
     const browser = resolveBrowserPath();
     return { title: "浏览器（逐帧截图用）", status: "ok", detail: browser };
   } catch (err) {
+    const setup = getSetupGuide();
     return {
       title: "浏览器（逐帧截图用）",
       status: "fail",
       detail: err instanceof Error ? err.message : String(err),
-      hint: "装 Chrome/Edge，或用 CHROME_PATH 指向浏览器可执行文件。",
+      hint: `${setup.browser.join("；")}。或用 CHROME_PATH 指向浏览器可执行文件。`,
     };
   }
 }
@@ -139,11 +198,12 @@ async function checkFfmpeg(): Promise<{ checks: Check[]; filters: string[] }> {
   const version = await runCmd(bin, ["-hide_banner", "-version"]);
   const spawnFailed = version.code === null && /ENOENT|not found|找不到|cannot find/i.test(version.stderr);
   if (spawnFailed) {
+    const setup = getSetupGuide();
     checks.push({
       title: "ffmpeg",
       status: "fail",
       detail: `跑不起来：${bin}（${version.stderr.split("\n")[0].trim()}）`,
-      hint: "装 ffmpeg 并加进 PATH，或用 FFMPEG_PATH 指向可执行文件。",
+      hint: `${setup.ffmpeg.join("；")}。或用 FFMPEG_PATH 指向可执行文件。`,
     });
     return { checks, filters: [] };
   }
@@ -167,6 +227,7 @@ async function checkFfmpeg(): Promise<{ checks: Check[]; filters: string[] }> {
     { name: "xfade", why: "转场" },
     { name: "acrossfade", why: "转场音频交叉淡化" },
     { name: "amix", why: "配乐混音" },
+    { name: "drawtext", why: "合规角标" },
   ];
   const missing = want.filter((w) => !new RegExp(`\\s${w.name}\\s`).test(filterText));
   if (missing.length === 0) {
@@ -217,6 +278,13 @@ async function checkFfmpeg(): Promise<{ checks: Check[]; filters: string[] }> {
         },
   );
 
+  checks.push({
+    title: "HEVC Alpha 编码",
+    status: "warn",
+    detail: "当前环境没有经过验证的 HEVC alpha 输出链路",
+    hint: "不要把普通 HEVC MP4 当透明片；透明底请使用 webm（VP9 alpha）。",
+  });
+
   return { checks, filters: want.map((w) => w.name) };
 }
 
@@ -227,11 +295,12 @@ async function checkFfprobe(): Promise<Check> {
   if (/^ffprobe version/i.test(line)) {
     return { title: "ffprobe", status: "ok", detail: `${probe} · ${line.slice(0, 80)}` };
   }
+  const setup = getSetupGuide();
   return {
     title: "ffprobe",
     status: "warn",
     detail: "没找到 ffprobe（本服务不依赖它，时长是靠 ffmpeg 读容器头算的）",
-    hint: "想自己做外部校验时装上就好；不影响出片。",
+    hint: `${setup.ffprobe.join("；")}；不影响出片。`,
   };
 }
 
@@ -288,12 +357,13 @@ function checkJobRecords(workDir: string): Check {
 export async function runDoctor(version: string): Promise<DoctorReport> {
   const nodeMajor = Number(process.versions.node.split(".")[0]);
   const checks: Check[] = [];
+  const setup = getSetupGuide();
 
   checks.push({
     title: "Node.js",
     status: nodeMajor >= 20 ? "ok" : "fail",
     detail: `${process.version} · ${process.platform}/${process.arch}`,
-    hint: nodeMajor >= 20 ? undefined : "本服务用 Node 20+ 的 API（原生 fetch 等），请升级 Node 再装。",
+    hint: nodeMajor >= 20 ? undefined : getSetupGuide().node.join("；"),
   });
 
   const ff = await checkFfmpeg();
@@ -345,6 +415,7 @@ export async function runDoctor(version: string): Promise<DoctorReport> {
   return {
     version,
     platform: `${os.platform()} ${os.release()} · ${os.cpus().length} 核 · ${(os.totalmem() / 1024 ** 3).toFixed(1)} GB 内存`,
+    setup,
     checks,
     summary,
   };
@@ -367,6 +438,16 @@ export function formatDoctorReport(report: DoctorReport): string {
         ? `结论：能出片，${report.summary.warn} 项要留意（不阻塞）。`
         : `结论：${report.summary.ok} 项全通过，可以直接出片。`,
   ];
+  if (report.summary.fail > 0 || report.summary.warn > 0) {
+    lines.push(
+      "",
+      "跨平台修复命令（不自动执行）：",
+      `  浏览器：${report.setup.browser.join("；")}`,
+      `  FFmpeg：${report.setup.ffmpeg.join("；")}`,
+      `  ffprobe：${report.setup.ffprobe.join("；")}`,
+      `  Node.js：${report.setup.node.join("；")}`,
+    );
+  }
   return lines.join("\n");
 }
 

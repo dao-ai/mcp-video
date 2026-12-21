@@ -22,6 +22,18 @@ if (prompts.length === 0) {
 const cases = [
   { name: "vertical_video", args: { topic: "AI 周报三件事", seconds: "12" } },
   { name: "storyboard_from_script", args: { script: "今天有三条 AI 新闻。第一条……", page: "/render/demo" } },
+  {
+    name: "render_template",
+    args: {
+      template: "news",
+      title: "今日 AI 快报",
+      subtitle: "三件重要进展",
+      items: "新模型发布,开源工具更新,行业标准发布",
+      accent: "#7c3aed",
+      durationSec: "6",
+      size: "vertical",
+    },
+  },
   { name: "quick_motion_html", args: { idea: "片头：标题从下往上滑入" } },
 ];
 

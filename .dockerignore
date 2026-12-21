@@ -1,0 +1,14 @@
+node_modules
+dist
+.test-build
+renders
+data
+logs
+.git
+.github
+.cache
+site/node_modules
+site/.next
+*.log
+.env
+.env.*

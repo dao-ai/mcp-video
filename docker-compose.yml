@@ -1,0 +1,23 @@
+services:
+  mcp-video:
+    build:
+      context: .
+    ports:
+      - "3001:3001"
+    environment:
+      VIDEO_MCP_HTTP_TOKEN: "${VIDEO_MCP_HTTP_TOKEN:?set VIDEO_MCP_HTTP_TOKEN in environment}"
+      VIDEO_MCP_BASE_URL: "${VIDEO_MCP_BASE_URL:-http://host.docker.internal:3000}"
+      VIDEO_MCP_OUTPUT_QUOTA_GB: "${VIDEO_MCP_OUTPUT_QUOTA_GB:-5}"
+      VIDEO_MCP_OUTPUT_KEEP_DAYS: "${VIDEO_MCP_OUTPUT_KEEP_DAYS:-7}"
+      VIDEO_MCP_KEEP_LATEST: "${VIDEO_MCP_KEEP_LATEST:-10}"
+      VIDEO_MCP_MAX_CONCURRENCY: "${VIDEO_MCP_MAX_CONCURRENCY:-1}"
+      VIDEO_MCP_HTTP_ALLOWED_HOSTS: "${VIDEO_MCP_HTTP_ALLOWED_HOSTS:-}"
+      VIDEO_MCP_HTTP_ALLOWED_ORIGINS: "${VIDEO_MCP_HTTP_ALLOWED_ORIGINS:-}"
+    volumes:
+      - mcp-video-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+volumes:
+  mcp-video-data:

@@ -8,7 +8,32 @@
 
 ## [Unreleased]
 
-（暂无）
+### 新增
+
+- `render_video` / `render_storyboard` 支持 `idempotencyKey`；显式键或 MCP `_meta.requestId` 可让超时重试复用既有任务，参数指纹变化时拒绝误用。
+- 新增 `--http` Streamable HTTP 模态（默认仍为 stdio），支持 bearer token 鉴权、健康检查和可配置监听地址/端口。
+- 增加透明底格式约束：新增 `transparentFormat=webm|hevc` 和 CLI `--transparent-format`；HEVC Alpha 未通过可复现验证时明确拒绝，不再误交普通 HEVC MP4。
+- `render_video` / `render_storyboard` 新增 `audioTracks`，支持最多 16 条附加音轨按片内绝对秒定位、音量和淡入淡出。
+- 任务落盘新增原始渲染参数与工具类型；`get_render` 返回复刻 recipe，`list_renders(includeParams=true)` 可为成片关联参数和 jobId。
+- `render_video` / `render_storyboard` 支持 `dryRun`、`budgetBytes`、`budgetSeconds`；新增 CLI 对应参数与环境变量兜底，提交前估算帧数、磁盘占用和耗时。
+- CI 新增 Ubuntu Hosted 真实浏览器渲染；冒烟同时覆盖工具清单、dry-run、预算拒绝、成片时长和产物回收。
+- 新增 `rerender_asset`；可按已完成任务的原始参数提交新任务或 dryRun，并支持覆盖参数。
+- HTTP 模式新增 `/preview/<jobId>` 与 `/assets/<jobId>/<文件名>`；支持多比例成片切换、Range 媒体播放和 Bearer 鉴权。
+- 新增 MCP Apps 预览资源 `ui://mcp-video/preview/{jobId}` 与工具 `_meta.ui.resourceUri`；支持客户端在对话内展示资产状态。
+- 新增 `resume_render` 与 `interrupted` 任务状态；进程重启后可区分已落盘成片与中断任务，并按原参数重新恢复。
+- 新增 Dockerfile、docker-compose 和 npm Docker 命令；容器内统一包含 Node.js、Chromium、FFmpeg 和 HTTP 服务。
+- 新增 `import_asset`；可从公开图片/视频 URL 导入受控素材目录，并校验私网地址、类型和大小上限。
+- 新增合规来源清单与画面标识：`render_video` / `render_storyboard` 支持 `compliance`，可烧录标识并生成成片 `.provenance.json`。
+- HTTP 模式新增 Host 与 Origin 白名单、CORS 预检响应和 Docker Compose 环境变量。
+- 新增 `render_video_task` MCP Tasks 异步入口，保留现有 jobId 轮询兼容路径。
+- `render_video_task` 增加取消监听：`tasks/cancel` 会关闭子渲染进程，避免取消后继续占用浏览器或 CPU。
+- MCP Tasks 状态与结果改为磁盘持久化，重启后仍可查询、分页和取回终态结果。
+- 新增生成式素材网关适配：`generate_asset` / `get_generation` 支持可灵、即梦或自定义 provider 标签，不内置第三方密钥或假官方端点。
+- 新增 `import_generation` 闭环：可将已完成生成任务的全部成品导入受控素材目录，并为每份素材写 AI 来源 provenance。
+- 新增 `publish_douyin` MCP 工具：默认检查登录或安全预演，只有显式授权才执行发布包和点击发布。
+- `render_storyboard` 新增分镜级 `assetPath` / `assetFit`，可直接引用本地 jpg/png/webp/gif/mp4/webm/mov/mkv 素材画布。
+- `doctor` 新增跨平台结构化修复指南：Windows/macOS/Linux 分别给出浏览器、FFmpeg、ffprobe 和 Node.js 的安装命令，不自动改系统环境。
+- 新增 `render_template` 提示词模板：支持标题卡、新闻卡、倒计时、图表和名言五种结构化画布。
 
 ## [0.12.2] - 2026-12-20
 

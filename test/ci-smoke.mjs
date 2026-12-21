@@ -33,15 +33,61 @@ await client.connect(transport);
 
 const { tools } = await client.listTools();
 const names = tools.map((t) => t.name);
-for (const required of ["render_video", "render_storyboard", "render_still", "get_render"]) {
+for (const required of ["render_video", "render_video_task", "render_storyboard", "render_still", "get_render", "resume_render", "import_generation", "publish_douyin"]) {
   if (!names.includes(required)) fail(`工具缺失：${required}`);
 }
 console.log(`✅ 工具清单完整：${names.join(", ")}`);
 
+const dryRun = await client.callTool(
+  {
+    name: "render_video",
+    arguments: {
+      html,
+      durationSec: 1,
+      fps: 12,
+      size: "square",
+      name: "ci-dry-run",
+      dryRun: true,
+    },
+  },
+  undefined,
+  { timeout: 30_000 },
+);
+const dryRunText = dryRun.content?.[0]?.text ?? "";
+if (!/未创建任务/.test(dryRunText)) fail("dryRun 未按预估模式返回");
+if (!dryRun.structuredContent?.dryRun) fail("dryRun 缺少 structuredContent");
+
+const rejected = await client.callTool(
+  {
+    name: "render_video",
+    arguments: {
+      html,
+      durationSec: 1,
+      fps: 30,
+      size: "square",
+      name: "ci-budget",
+      budgetSeconds: 1,
+    },
+  },
+  undefined,
+  { timeout: 30_000 },
+);
+if (!rejected.isError) fail("预算超限没有返回 isError");
+if (!/预算不足/.test(rejected.content?.[0]?.text ?? "")) fail("预算拒绝文案异常");
+console.log("✅ dry-run 与预算拒绝通过");
+
 const res = await client.callTool(
   {
     name: "render_video",
-    arguments: { html, durationSec: 1, fps: 12, size: "square", name: "ci-smoke", waitSec: 180 },
+    arguments: {
+      html,
+      durationSec: 1,
+      fps: 12,
+      size: "square",
+      name: "ci-smoke",
+      waitSec: 180,
+      idempotencyKey: `ci-smoke-${Date.now()}`,
+    },
   },
   undefined,
   { timeout: 300_000 },
@@ -79,6 +125,26 @@ const link = res.content?.find((c) => c.type === "resource_link");
 if (!link) fail("缺少 resource_link 结果项");
 
 console.log(`✅ 链路通过：${duration.toFixed(2)}s / ${sizeMB.toFixed(2)} MB / 12 帧`);
+
+const rerenderJobId = /任务 ([a-z0-9]+)/i.exec(text)?.[1] ??
+  /任务 id[:：]\s*([a-z0-9]+)/i.exec(text)?.[1];
+if (rerenderJobId) {
+  const rerender = await client.callTool(
+    {
+      name: "rerender_asset",
+      arguments: {
+        jobId: rerenderJobId,
+        dryRun: true,
+        overrides: { name: "ci-rerender-preview" },
+      },
+    },
+    undefined,
+    { timeout: 60_000 },
+  );
+  if (rerender.isError) fail("rerender_asset dryRun 返回错误");
+  if (!rerender.structuredContent?.recipe) fail("rerender_asset 缺少复刻 recipe");
+  console.log("✅ 资产复刻预估通过");
+}
 
 fs.rmSync(file, { force: true });
 await client.close();

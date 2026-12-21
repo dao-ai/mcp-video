@@ -44,6 +44,51 @@ npx @dao-ai/mcp-video render --page /render/demo --duration 8 --size vertical --
 npx @dao-ai/mcp-video still  --page /render/demo --at 1.5 --name cover
 ```
 
+### Docker 部署
+
+```bash
+set VIDEO_MCP_HTTP_TOKEN=<至少16位随机令牌>
+npm run docker:up
+```
+
+PowerShell 下可用：
+
+```powershell
+$env:VIDEO_MCP_HTTP_TOKEN="至少16位随机令牌"
+npm run docker:up
+```
+
+容器入口是 `http://127.0.0.1:3001/mcp`，健康检查是 `/health`，成片和任务记录保存在 `mcp-video-data` 卷。
+
+### Streamable HTTP（远程客户端）
+
+本地开发默认仍使用 stdio。需要让手机、云主机或其他远程 MCP 客户端连接时：
+
+```bash
+node dist/index.js --http --host 127.0.0.1 --port 3001 --token "<至少16位随机令牌>"
+```
+
+服务入口是 `http://127.0.0.1:3001/mcp`，健康检查是 `/health`。所有 `/mcp` 请求必须携带：
+
+```text
+Authorization: Bearer <令牌>
+```
+
+成片预览入口：`/preview/<jobId>`，同一任务的多比例成片可在页面内切换。媒体由 `/assets/<jobId>/<文件名>` 提供，并使用相同 Bearer 鉴权和 HTTP Range 播放。
+
+支持 MCP Apps 的客户端会收到 `_meta.ui.resourceUri`，并读取 `ui://mcp-video/preview/<jobId>` 的 HTML 资源直接在对话中展示资产状态；不支持 MCP Apps 的客户端仍可使用 HTTP `/preview/<jobId>`。
+
+也可使用 `VIDEO_MCP_HTTP_HOST`、`VIDEO_MCP_HTTP_PORT` 和 `VIDEO_MCP_HTTP_TOKEN` 环境变量。生产部署应只监听受信网络或放在 TLS 反向代理后，未配置至少 16 位令牌时 HTTP 模式不会启动。
+
+可选白名单：
+
+```text
+VIDEO_MCP_HTTP_ALLOWED_HOSTS=localhost,127.0.0.1,example.com
+VIDEO_MCP_HTTP_ALLOWED_ORIGINS=https://app.example.com,https://studio.example.com
+```
+
+未设置主机白名单时允许任意 Host；未设置来源白名单时浏览器跨域来源会被拒绝。设置 `*` 可允许任意来源，仅建议用于受控开发环境。
+
 ## 环境自检（`doctor`）
 
 换新机器、或者出片报错时先跑这个，别等渲染到一半才发现缺 ffmpeg 或者盘写不进去：
@@ -54,6 +99,8 @@ node dist/index.js doctor --json   # 机器可读，退出码：有 ❌ 为 1
 ```
 
 MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能让它跑。
+
+`doctor` 会根据 Windows、macOS 或 Linux 给出对应修复命令（winget/choco、brew、apt），只展示不自动执行；JSON 报告包含 `setup` 字段，脚本可直接读取。
 
 它逐项实测并给出修法：
 
@@ -89,6 +136,43 @@ MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能�
 | `doctor` | 环境自检：ffmpeg 滤镜/编码器、浏览器、目录可写与空间、页面服务 |
 | `clean_renders` | 按配额/保留天数清旧成片与残留临时目录（可 dryRun 预演） |
 | `list_renders` | 列出输出目录里的成片与静帧 |
+| `import_asset` | 下载公开图片/视频素材到受控目录，可直接用于分镜 `assetPath` |
+| `render_video_task` | MCP Tasks 异步短片入口；支持 tasks/get、tasks/result 和 tasks/cancel |
+| `generate_asset` | 提交可灵、即梦或自定义生成网关任务 |
+| `get_generation` | 查询生成任务状态和成品 URL |
+| `import_generation` | 将已完成生成任务的全部成品导入受控素材目录，并写来源 provenance |
+| `publish_douyin` | 棉麻抖音发布；默认只检查登录，只有显式 `publish=true` 才点击发布 |
+
+`tasks/cancel` 会关闭对应的子渲染进程；取消状态不会再被后台完成结果覆盖。Tasks 状态和结果现在落盘到 `VIDEO_MCP_WORK_DIR/mcp-tasks`；重启后仍可查询和取回状态。运行中断任务仍应使用现有任务落盘与 `resume_render`恢复成片。
+| `render_video` / `render_storyboard` 的 `compliance` 参数 | 烧录 AI 生成标识，并生成 `.provenance.json` 来源清单 |
+
+渲染预算：
+
+- `render_video` 和 `render_storyboard` 支持 `dryRun=true`，只返回帧数、预计成片大小、临时磁盘和预计耗时，不创建任务
+- 使用 `budgetBytes` / `budgetSeconds` 可限制单次请求；也可用 `VIDEO_MCP_BUDGET_BYTES` / `VIDEO_MCP_BUDGET_SECONDS` 设置全局兜底
+- CLI 可用 `--dry-run`、`--budget-bytes` 和 `--budget-seconds`
+
+资产复刻：
+
+- `get_render` 完成后会返回任务的原始 `params` 与 `rerenderRecipe`
+- `list_renders({ includeParams: true })` 会在结构化结果里为每个成片关联 `jobId`、原始参数和复刻 recipe
+- recipe 中会移除 `idempotencyKey` 和 `waitSec`，避免把重试等待或幂等键带进新版本
+- `rerender_asset({ jobId, overrides, dryRun })` 可按已完成任务提交新渲染或只做 dryRun 预估
+- `resume_render({ jobId, overrides })` 可恢复服务重启后标记为 `interrupted` 的任务；会重新提交原参数，不复用失效进程
+
+### 渲染重试幂等
+
+`render_video` 和 `render_storyboard` 支持 `idempotencyKey`：
+
+```jsonc
+{
+  "idempotencyKey": "weekly-news-2026-12-20",
+  "page": "/render/demo",
+  "durationSec": 8
+}
+```
+
+相同键和参数的重试会复用原任务，不再重复渲染；超时等待不同、改变渲染参数或更换工具不会影响幂等。未传键时，服务也会使用 MCP 请求的 `_meta.requestId` 做相同去重。键记录保留 14 天。
 
 ### 提示词模板（客户端里打 `/` 就有）
 
@@ -96,7 +180,20 @@ MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能�
 | --- | --- | --- |
 | `vertical_video` | 一句话出竖版短视频，自动走「静帧确认 → 出片」 | `topic`、`seconds` |
 | `storyboard_from_script` | 文案自动拆分镜，一次调用出长片 | `script`、`page` |
+| `render_template` | 标题卡、新闻卡、倒计时、图表或名言模板 | `template`、`title`、`subtitle`、`items`、`accent`、`durationSec`、`size` |
 | `quick_motion_html` | 不改项目，现场写 HTML 动画出片 | `idea` |
+
+生成网关环境变量：
+
+```text
+VIDEO_MCP_GENERATOR_URL=https://api.example.com/generations
+VIDEO_MCP_GENERATOR_STATUS_URL=https://api.example.com/generations/{taskId}
+VIDEO_MCP_GENERATOR_API_KEY=<密钥>
+VIDEO_MCP_GENERATOR_AUTH_HEADER=Authorization
+VIDEO_MCP_GENERATOR_ALLOW_PRIVATE=0
+```
+
+服务不内置可灵、即梦或第三方秘钥；`provider` 只作为 provider 名称。提交和轮询请求由通用 JSON 接口适配，需由部署方提供真实网关地址。
 
 模板的作用是把「先静帧确认、别乱改项目、超时用 jobId 轮询」这些约定固化给智能体，省掉一遍遍口头叮嘱。客户端的 `/` 菜单里看不到时，照 [docs/mcp-usage.md](docs/mcp-usage.md) 第三节的句子直接粘一样管用。
 
@@ -117,6 +214,14 @@ MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能�
     { "page": "/render/title", "durationSec": 3, "audioPath": "E:\\audio\\a.mp3" },
     { "page": "/render/body", "durationSec": 8 },
     { "html": "<div style='...'>尾板</div>", "durationSec": 2 }
+  ]
+}
+
+// ④ 本地生成式素材：图片和视频可直接作为分镜画布
+{
+  "segments": [
+    { "assetPath": "E:\\media\\cover.png", "assetFit": "cover", "durationSec": 3 },
+    { "assetPath": "E:\\media\\clip.mp4", "assetFit": "contain", "durationSec": 8 }
   ]
 }
 
@@ -154,12 +259,26 @@ MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能�
 - `size`：`vertical`(1080×1920) / `square`(1080×1080) / `landscape`(1920×1080) / `portrait`(1080×1350)，也可用 `width`+`height` 自定义
 - `durationSec`（默认 6）、`fps`（默认 30）、`startOffsetSec`（从动画第几秒开拍）
 - `audioPath` + `audioVolume`：混入音轨
+- `audioTracks`：附加音轨按片内绝对秒定位，最多 16 条
 - `subtitles` / `subtitlesPath`：字幕（SRT/WebVTT 文本或文件），直接烧进画面；`.ass` 原样使用
 - `subtitleFont`：字幕字体名，默认按系统挑中文字体
 - `crf`（默认 18，越小越清晰）、`workers`（默认 1，本机实测并行反而慢）
 - `waitSelector` / `hideSelectors`：等元素就绪 / 隐藏元素
 - `waitSec`（默认 40）：同步等待上限，超时先返回 `jobId`
 - `keepFrames`：保留中间帧便于排查
+
+附加音轨示例：
+
+```jsonc
+{
+  "html": "<div>定时音效示例</div>",
+  "durationSec": 10,
+  "audioTracks": [
+    { "path": "E:\\audio\\开场音效.mp3", "atSec": 0.5, "volume": 0.8 },
+    { "path": "E:\\audio\\转场音效.wav", "atSec": 4.2, "fadeInSec": 0.1, "fadeOutSec": 0.3 }
+  ]
+}
+```
 
 ### 字幕
 
@@ -483,7 +602,8 @@ node dist/index.js render --page ./scene.html --duration 4 --transparent --name 
 - 采集端：CDP 把页面默认背景色的 alpha 设成 0，再用 CSS 把 `html/body/#__next/main` 的背景压成 `transparent`；编码端强制 PNG 帧（JPEG 没有 alpha）。
 - 编码：`libvpx-vp9` + `yuva420p`，`-b:v 0 -crf 28 -row-mt 1`，**必须 `-auto-alt-ref 0`**（开了 alt-ref 会把 alpha 平面吃掉）；webm 不能带 `-movflags +faststart`；有音频时用 `libopus 128k`（webm 不收 AAC）。
 - 透明底**不走分片**：分段拼接会打断 alpha 链，所以 `shards` 在 `transparent` 下自动收敛为 1，速度会比不透明同片长约慢 1 倍。
-- 播放注意：Alpha 只在支持 VP9 alpha 的播放器里可见（Chrome/Edge、剪映、AE/PR 导入 webm）；Safari/iOS 不支持，需要透明的话得另出 HEVC-alpha mp4，本服务暂不提供。
+- 播放注意：Alpha 只在支持 VP9 alpha 的播放器里可见（Chrome/Edge、剪映、AE/PR 导入 webm）；Safari/iOS 等仍可能需要 HEVC-alpha MP4。
+- 本服务只接受经过验证的透明链路。`transparentFormat=hevc` 会明确拒绝，避免把普通 HEVC MP4 当透明片交付；HEVC Alpha 需等专用双轨 QuickTime 编码链路可复现后再启用。
 - 实测（1080×1920 / 30 fps / 1 秒片）：采集 PNG 的 alpha 分布为 94.9% 全透明，成片 webm 解码后仍是 94.6% 全透明（`-c:v libvpx-vp9` 解码可见 alpha 平面）；带音轨时 `vp9 + opus 48 kHz`，响度 **−16.8 dB**（走 loudnorm）。
 
 ## 多比例一次出（9:16 / 1:1 / 16:9）
@@ -626,7 +746,7 @@ mcp-video/
 - 逐帧截图跑的是整机 CPU，边渲染边做重活会拖慢并影响每帧耗时
 - 页面里的 `position: fixed` 元素不会滚动，需要滚动动画时自己用 `transform` 模拟
 - 音频按整轨处理（含淡入淡出、ducking、响度归一化），不做逐帧波形对齐
-- 透明底只出 VP9 alpha 的 webm：Safari / iOS 不认，需要透明 mp4 得另走 HEVC-alpha（暂未实现）
+- 透明底当前只交付 VP9 alpha 的 webm：本地/跨平台 FFmpeg 没有可靠 HEVC alpha 编码链路；`transparentFormat=hevc` 会明确拒绝普通 HEVC 伪透明片
 - 多比例一次出只支持 `vertical` / `square` / `landscape` / `portrait` 四个预设，任意自定义宽高只能单份出
 
 
