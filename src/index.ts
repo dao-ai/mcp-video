@@ -44,6 +44,7 @@ import {
   type TransparentFormat,
 } from "./render.js";
 import { idempotencyIdentity } from "./idempotency.js";
+import { forwardAbort } from "./abort.js";
 import {
   bearerAuthorized,
   corsHeaders,
@@ -940,7 +941,6 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
 
 const taskStore = new DiskTaskStore(path.join(resolveWorkDir(), "mcp-tasks"));
 const taskMessageQueue = new InMemoryTaskMessageQueue();
-const taskRunClosers = new Map<string, () => Promise<void>>();
 
 const server = new McpServer(
   { name: "mcp-video", version: VERSION },
@@ -976,6 +976,8 @@ server.experimental.tasks.registerToolTask(
       size: z.enum(["vertical", "square", "landscape", "portrait"]).optional(),
       name: z.string().optional(),
       waitSec: z.number().min(1).max(240).optional(),
+      idempotencyKey: z.string().min(1).max(200).optional()
+        .describe("幂等键：同一键重试复用既有渲染，不重复出片。不填时用 MCP 请求 id。"),
     },
     execution: { taskSupport: "optional" },
   },
@@ -985,37 +987,28 @@ server.experimental.tasks.registerToolTask(
         ttl: extra.taskRequestedTtl,
       });
       await extra.taskStore.updateTaskStatus(task.taskId, "working", "正在渲染");
+
+      // 进程内直接复用渲染核心：不再 spawn 子进程自调用 MCP。
+      // 好处：不依赖 cwd 下有 dist/index.js；取消直接转接到渲染的
+      // AbortController，浏览器/ffmpeg 真正终止；取消延迟从 250ms 轮询降到事件驱动。
+      const controller = new AbortController();
+      // SDK 的 tasks/cancel 只把 taskStore 状态改成 cancelled，没有钩子通知
+      // handler，所以仍需轮询感知取消（这是 SDK 的边界，不是自调用）。
+      const cancelPoll = setInterval(() => {
+        void (async () => {
+          const current = await extra.taskStore.getTask(task.taskId);
+          if (current?.status !== "cancelled") return;
+          clearInterval(cancelPoll);
+          controller.abort();
+        })();
+      }, 100);
+
       void (async () => {
-        const transport = new StdioClientTransport({
-          command: process.execPath,
-          args: [path.resolve("dist/index.js")],
-          stderr: "inherit",
-        });
-        const client = new Client(
-          { name: "render-video-task", version: "0.0.1" },
-          { capabilities: {} },
-        );
-        let pollTimer: NodeJS.Timeout | undefined;
         try {
-          await client.connect(transport);
-          taskRunClosers.set(task.taskId, () => client.close());
-          pollTimer = setInterval(() => {
-            void (async () => {
-              const current = await extra.taskStore.getTask(task.taskId);
-              if (current?.status !== "cancelled") return;
-              clearInterval(pollTimer);
-              taskRunClosers.delete(task.taskId);
-              await client.close().catch(() => undefined);
-            })();
-          }, 250);
-          const result = await client.callTool(
-            {
-              name: "render_video",
-              arguments: { ...args, waitSec: args.waitSec ?? 180 },
-            },
-            undefined,
-            { timeout: 300_000 },
-          );
+          const result = await renderVideoCore(args, extra, {
+            signal: controller.signal,
+            waitForCompletion: true,
+          });
           const current = await extra.taskStore.getTask(task.taskId);
           if (!current || current.status === "cancelled") return;
           await extra.taskStore.storeTaskResult(
@@ -1035,11 +1028,10 @@ server.experimental.tasks.registerToolTask(
             });
           }
         } finally {
-          if (pollTimer) clearInterval(pollTimer);
-          taskRunClosers.delete(task.taskId);
-          await client.close().catch(() => undefined);
+          clearInterval(cancelPoll);
         }
       })();
+
       return { task };
     },
     async getTask(_args, extra) {
@@ -1578,7 +1570,18 @@ server.registerTool(
         .describe("同步等待上限（秒），默认 40。超时则先返回任务 id，避免客户端超时。"),
     },
   },
-  async (args, extra) => {
+  (args, extra) => renderVideoCore(args, extra),
+);
+
+/** 渲染核心：供 render_video 工具与 render_video_task 进程内复用。
+ *  opts.signal 由调用方（MCP Task）持有，abort 时终止浏览器与 ffmpeg。 */
+async function renderVideoCore(
+  // 这两个参数由 registerTool 按 inputSchema 推导后透传；此处按原样接收，
+  // 保持与内联 handler 完全一致的入参（项目 lint 已对第三方封装放宽 any）。
+  args: any,
+  extra: any,
+  opts: { signal?: AbortSignal; waitForCompletion?: boolean } = {},
+): Promise<CallToolResult> {
     const identity = idempotencyIdentity("render_video", args, extra);
     if (identity) {
       const existing = await findIdempotentJob(identity);
@@ -1721,6 +1724,9 @@ server.registerTool(
     }
 
     const controller = new AbortController();
+    // MCP Task 取消联动：外部 signal abort 时，转接到本渲染的 controller，
+    // 让浏览器关闭、ffmpeg 终止、帧序列清理都能真正发生（进程内调用的关键）。
+    const detachAbort = forwardAbort(opts.signal, controller);
     const job: RenderJob = {
       id,
       status: "queued",
@@ -1935,6 +1941,7 @@ server.registerTool(
         await fs.rm(subtitleDir, { recursive: true, force: true }).catch(() => undefined);
         await fs.rm(shardDir, { recursive: true, force: true }).catch(() => undefined);
         await target.cleanup?.();
+        detachAbort();
         await persistJob(job);
       }
     })();
@@ -1943,7 +1950,12 @@ server.registerTool(
     if (identity) await persistIdempotency(identity, job.id);
 
     const waitMs = (args.waitSec ?? 40) * 1000;
-    await Promise.race([job.done, new Promise((resolve) => setTimeout(resolve, waitMs))]);
+    await Promise.race([
+      job.done,
+      // Task 模式全程在后台跑，必须等到真正收尾再回写结果，
+      // 否则 waitSec 超时会把「还在渲染」误存成 completed。
+      ...(opts.waitForCompletion ? [] : [new Promise((resolve) => setTimeout(resolve, waitMs))]),
+    ]);
 
     if (job.status === "error" || job.status === "cancelled") {
       return { content: [{ type: "text", text: jobSummary(job) }], isError: true };
@@ -1989,8 +2001,7 @@ server.registerTool(
         })),
       ],
     };
-  },
-);
+}
 
 server.registerTool(
   "render_storyboard",
