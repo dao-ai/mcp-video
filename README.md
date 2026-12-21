@@ -143,7 +143,7 @@ MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能�
 | `import_generation` | 将已完成生成任务的全部成品导入受控素材目录，并写来源 provenance |
 | `publish_douyin` | 棉麻抖音发布；默认只检查登录，只有显式 `publish=true` 才点击发布 |
 
-`tasks/cancel` 会关闭对应的子渲染进程；取消状态不会再被后台完成结果覆盖。Tasks 状态和结果现在落盘到 `VIDEO_MCP_WORK_DIR/mcp-tasks`；重启后仍可查询和取回状态。运行中断任务仍应使用现有任务落盘与 `resume_render`恢复成片。
+`tasks/cancel` 通过 AbortSignal 转接到渲染的 `AbortController`，真正关闭浏览器、终止 ffmpeg 并清理帧序列（进程内调用，不再依赖子进程）；取消状态不会再被后台完成结果覆盖。Tasks 状态和结果现在落盘到 `VIDEO_MCP_WORK_DIR/mcp-tasks`；重启后仍可查询和取回状态。运行中断任务仍应使用现有任务落盘与 `resume_render` 恢复成片。
 | `render_video` / `render_storyboard` 的 `compliance` 参数 | 烧录 AI 生成标识，并生成 `.provenance.json` 来源清单 |
 
 渲染预算：
