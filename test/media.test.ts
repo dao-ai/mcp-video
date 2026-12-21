@@ -55,12 +55,12 @@ describe("生成式/本地素材画布", () => {
 describe("重定向下载安全（SSRF 防护）", () => {
   it("302 跳转到私网地址会被拒绝", async () => {
     let calls = 0;
-    const fetchImpl: typeof fetch = async () => {
+    const fetchImpl: typeof fetch = () => {
       calls += 1;
-      return new Response(null, {
+      return Promise.resolve(new Response(null, {
         status: 302,
         headers: { location: "http://127.0.0.1/secret" },
-      });
+      }));
     };
     await assert.rejects(
       () => fetchValidated("https://example.com/a.png", undefined, { fetchImpl }),
@@ -70,8 +70,8 @@ describe("重定向下载安全（SSRF 防护）", () => {
   });
 
   it("跳转到云元数据地址同样被拒绝", async () => {
-    const fetchImpl: typeof fetch = async () =>
-      new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data/" } });
+    const fetchImpl: typeof fetch = () =>
+      Promise.resolve(new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data/" } }));
     await assert.rejects(
       () => fetchValidated("https://example.com/a.png", undefined, { fetchImpl }),
       /私网/,
@@ -80,12 +80,12 @@ describe("重定向下载安全（SSRF 防护）", () => {
 
   it("allowPrivate=true 时允许跟随私网跳转", async () => {
     let calls = 0;
-    const fetchImpl: typeof fetch = async () => {
+    const fetchImpl: typeof fetch = () => {
       calls += 1;
       if (calls === 1) {
-        return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:8080/a.png" } });
+        return Promise.resolve(new Response(null, { status: 302, headers: { location: "http://127.0.0.1:8080/a.png" } }));
       }
-      return new Response("ok", { status: 200 });
+      return Promise.resolve(new Response("ok", { status: 200 }));
     };
     const res = await fetchValidated("https://example.com/a.png", undefined, {
       fetchImpl,
@@ -96,8 +96,8 @@ describe("重定向下载安全（SSRF 防护）", () => {
   });
 
   it("重定向超过上限会报错", async () => {
-    const fetchImpl: typeof fetch = async () =>
-      new Response(null, { status: 302, headers: { location: "https://example.com/loop" } });
+    const fetchImpl: typeof fetch = () =>
+      Promise.resolve(new Response(null, { status: 302, headers: { location: "https://example.com/loop" } }));
     await assert.rejects(
       () => fetchValidated("https://example.com/a.png", undefined, { fetchImpl, maxRedirects: 3 }),
       /重定向次数超过上限/,

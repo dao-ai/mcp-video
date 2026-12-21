@@ -63,7 +63,7 @@ const rejected = await client.callTool(
     arguments: {
       html,
       durationSec: 1,
-      fps: 12,
+      fps: 30,
       size: "square",
       name: "ci-budget",
       budgetSeconds: 1,
