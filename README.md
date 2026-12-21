@@ -691,7 +691,7 @@ git push origin main --tags                 # ← 推 tag 即触发 publish.yml
 
 ```powershell
 npm audit signatures            # 在装了本包的项目里跑
-npm view @dao-ai/mcp-video@0.12.2 --json dist.attestations
+npm view @dao-ai/mcp-video@0.13.0 --json dist.attestations
 ```
 
 - **前提是源码仓库公开**。npm 官方明确：私有仓库即使包本身是 public 也不会生成 provenance（发布直接 422），这也是本仓库 2026-12-20 转为 public 的原因。
