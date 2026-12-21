@@ -8,6 +8,35 @@
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-21
+
+### 变更
+
+- **默认自动分片**：不传 `shards` 时按片长、逻辑核数和空闲内存自动挑片数——片长 ≥ 8 秒、逻辑核 ≥ 4、空闲内存 ≥ 1.5 GB 取 2 片；逻辑核 ≥ 12 且片长 ≥ 30 秒取 3 片；其余情况 1 片。透明底、`keepFrames`、`workers>1` 一律不分片。显式传 `shards: 1` 即可回到单进程。命令行 `render` 用同一套规则（`--shards`）。
+- **每帧只等 1 帧 rAF**：`__mcpSeek` 后原来等 2 帧再截图，现在默认 1 帧。依据：CDP `Page.captureScreenshot` 自身会强制一次新合成，实测 1 帧与 2 帧出的帧 JPEG 字节完全相同（内联 WAAPI 场景与 Next.js 画布页各 8 个时间点），整片 SSIM 1.000000。新增 `frameSync`（MCP 参数）/ `--frame-sync`（CLI）可选 `single | double`，给在 rAF 里再做异步更新的页面留退路。
+- **命令行 `render` 也走边采边编**：以前 CLI 固定「全部帧落盘 → 再编码」，现在与 MCP 工具共用 `captureAndEncode`，帧直接进 ffmpeg stdin（`--keep-frames` 时仍落盘）。
+- **页面就绪判定更宽松**：`page.goto` 由 `networkidle` 改为 `domcontentloaded`，再把 `networkidle` 当有界等待（默认 3 秒，超时不算失败）。有轮询/长连接/HMR 的页面不再卡满 45 秒超时后整条渲染失败；字体与图片仍在后面显式等待。
+
+### 性能
+
+本机 i5-8350U（4 物理核 / 8 逻辑核）、1080×1920 / 30 fps / crf18：
+
+| 场景 | 0.13.x | 0.14.0 | 变化 |
+| --- | --- | --- | --- |
+| 8 秒 240 帧（CLI） | 29.3 s | 23.9 s | −18% |
+| 15 秒 450 帧（CLI） | 56.2 s | 34.1 s | −39% |
+| 6 秒 180 帧（Next.js 画布页，MCP） | 28.8 s | 24.0 s | −17% |
+
+分片单独看：8 秒片 1 片 29.3 s / 2 片 24.6 s / 3 片 28.4 s；15 秒片 56.2 s / 42.7 s / 47.5 s。这台机器 3 片会因物理核与内存不足退步，所以自动策略保守取 2。
+
+### 修复
+
+- 页面有轮询或长连接时 `goto(waitUntil:"networkidle")` 会等满 `readyTimeoutMs` 再抛错、整条渲染失败——改为有界等待，不再误判。
+
+### 说明
+
+- 自动分片对 `budgetSeconds` 预估没有影响（估算仍是偏保守的单进程口径），只会让实际更快，不会误拒。
+
 ## [0.13.0] - 2026-12-21
 
 ### 新增
@@ -227,7 +256,8 @@
 - 项目由「机枢日报」视频流水线拆分而来，先叫 `nextjs-video-mcp`，后统一命名为 `mcp-video`；日报相关流水线已迁出到独立仓库，本仓库只保留通用渲染能力。
 - 期间踩过并修掉的坑：出片前预热页面、退出码 3 自动重试、子进程输出强制 UTF-8、BGM 前段听不见（`dynaudnorm`）、CI 与 self-hosted runner 搭建。
 
-[Unreleased]: https://github.com/dao-ai/mcp-video/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/dao-ai/mcp-video/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/dao-ai/mcp-video/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/dao-ai/mcp-video/compare/v0.12.2...v0.13.0
 [0.12.2]: https://github.com/dao-ai/mcp-video/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/dao-ai/mcp-video/compare/v0.12.0...v0.12.1
