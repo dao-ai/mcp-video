@@ -199,8 +199,9 @@ async function persistIdempotency(identity: { hash: string; fingerprint: string 
       JSON.stringify({ hash: identity.hash, fingerprint: identity.fingerprint, jobId }, null, 2),
       "utf8",
     );
-  } catch {
-    /* 键落盘失败不应阻断首次渲染 */
+  } catch (err) {
+    // 落盘失败不阻断首次渲染，但必须留痕：否则幂等承诺静默失效，排查无门
+    console.error(`[mcp-video] 幂等键落盘失败（jobId=${jobId}）：${errorMessage(err)}`);
   }
 }
 
@@ -1939,7 +1940,7 @@ server.registerTool(
     })();
 
     rememberJob(job);
-    if (identity) void persistIdempotency(identity, job.id);
+    if (identity) await persistIdempotency(identity, job.id);
 
     const waitMs = (args.waitSec ?? 40) * 1000;
     await Promise.race([job.done, new Promise((resolve) => setTimeout(resolve, waitMs))]);
@@ -2453,7 +2454,7 @@ server.registerTool(
     })();
 
     rememberJob(job);
-    if (identity) void persistIdempotency(identity, job.id);
+    if (identity) await persistIdempotency(identity, job.id);
     await Promise.race([
       job.done,
       new Promise((resolve) => setTimeout(resolve, (args.waitSec ?? 40) * 1000)),
@@ -3724,8 +3725,8 @@ async function startHttpServer(args: {
         if (range && /^bytes=\d*-\d*$/.test(range)) {
           const match = /^bytes=(\d*)-(\d*)$/.exec(range);
           const start = match?.[1] ? Number(match[1]) : 0;
-          const end = match?.[2] ? Number(match[2]) : stat.size - 1;
-          if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || end >= stat.size) {
+          const end = match?.[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= stat.size) {
             res.writeHead(416, { "content-range": `bytes */${stat.size}` });
             res.end();
             return;
@@ -3796,7 +3797,12 @@ async function startHttpServer(args: {
     `[mcp-video] v${VERSION} 已就绪（Streamable HTTP http://${args.host}:${args.port}/mcp）`,
   );
 
+  // 长期运行的 HTTP 服务需要定期清理过期任务/幂等键，否则目录会无限堆积
+  const pruneTimer = setInterval(() => void pruneJobRecords(), 6 * 3600 * 1000);
+  pruneTimer.unref();
+
   const shutdown = async () => {
+    clearInterval(pruneTimer);
     await transport.close();
     await server.close();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));

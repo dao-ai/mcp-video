@@ -95,7 +95,7 @@ export function previewPage(jobId: string, assets: PreviewAsset[]): string {
     const select=document.querySelector("#asset");
     const preview=document.querySelector("#preview");
     select.addEventListener("change",()=>{
-      preview[preview.tagName==="VIDEO"?"src":"src"]=select.value;
+      preview.src=select.value;
       if(preview.tagName==="VIDEO") preview.load();
     });
   </script>
