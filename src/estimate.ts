@@ -40,8 +40,12 @@ export function estimateRender(input: RenderEstimateInput): RenderEstimate {
   );
   const estimatedDiskBytes =
     estimatedOutputBytes + estimatedFrameBytes + estimatedTempBytes;
+  // 单帧渲染耗时与像素数正相关：以 1080p 为基准 0.09 秒/帧，高分辨率按比例放大。
+  // 1.5 为安全系数——逐帧截图 + 编码存在固定开销，宁可高估也不要低估预算。
+  // 非法尺寸（pixels<=0）时按 1080p 基准兜底，避免估算为 0。
+  const pixelScale = pixels > 0 ? pixels / (1920 * 1080) : 1;
   const estimatedSeconds = Math.ceil(
-    framesPerCopy * (1920 * 1080 / pixels) * 0.09 * copies,
+    framesPerCopy * pixelScale * 0.09 * 1.5 * copies,
   );
 
   return {

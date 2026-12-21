@@ -159,6 +159,27 @@ describe("渲染预算预估", () => {
     assert.ok(transparentKeep.estimatedDiskBytes > normal.estimatedDiskBytes);
   });
 
+  it("耗时随分辨率升高而增加（高分辨率不再被低估）", () => {
+    const small = estimateRender({ width: 640, height: 360, durationSec: 10, fps: 30 });
+    const full = estimateRender({ width: 1920, height: 1080, durationSec: 10, fps: 30 });
+    const uhd = estimateRender({ width: 3840, height: 2160, durationSec: 10, fps: 30 });
+    assert.ok(small.estimatedSeconds < full.estimatedSeconds);
+    assert.ok(full.estimatedSeconds < uhd.estimatedSeconds);
+    // 4K 像素是 1080p 的 4 倍，耗时也应按约 4 倍放大（允许 ceil 取整误差）
+    assert.ok(uhd.estimatedSeconds >= full.estimatedSeconds * 3.9);
+  });
+
+  it("1080p 基准耗时含 1.5 安全系数", () => {
+    // 10 秒 × 30fps = 300 帧，1080p 基准 0.09 秒/帧 × 1.5 = 40.5 → 41 秒
+    const estimate = estimateRender({ width: 1920, height: 1080, durationSec: 10, fps: 30 });
+    assert.equal(estimate.estimatedSeconds, 41);
+  });
+
+  it("非法尺寸不会让耗时估算为 0", () => {
+    const estimate = estimateRender({ width: 0, height: 0, durationSec: 10, fps: 30 });
+    assert.ok(estimate.estimatedSeconds > 0);
+  });
+
   it("环境预算只接受非负有限值", () => {
     assert.deepEqual(resolveBudget({} as NodeJS.ProcessEnv), { maxBytes: 0, maxSeconds: 0 });
     assert.deepEqual(
