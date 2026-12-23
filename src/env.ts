@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
+import { discoverDevServer } from "./dev-server.js";
 
 /** Chrome / Edge 常见安装位置，按优先级探测 */
 const BROWSER_CANDIDATES = [
@@ -33,9 +34,13 @@ export function resolveFfmpegPath(): string {
   return process.env.FFMPEG_PATH || "ffmpeg";
 }
 
-/** Next.js 开发服务器地址，可用 VIDEO_MCP_BASE_URL 覆盖 */
+/**
+ * Next.js 开发服务器地址。
+ * 优先级：VIDEO_MCP_BASE_URL > 存活的 `.next/dev/lock`（next 换过端口也能自动跟上）
+ *        > 默认 http://localhost:3000。
+ */
 export function resolveBaseUrl(): string {
-  return (process.env.VIDEO_MCP_BASE_URL || "http://localhost:3000").replace(/\/+$/, "");
+  return discoverDevServer().url;
 }
 
 /** 视频产物输出目录 */
@@ -51,6 +56,16 @@ export function resolveWorkDir(): string {
     process.env.VIDEO_MCP_WORK_DIR || path.join(os.tmpdir(), "mcp-video");
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+/** HTTP 服务监听配置（与 `--http` 启动参数同源读取，供工具拼预览链接） */
+export function resolveHttpConfig(): { host: string; port: number; token: string | undefined } {
+  const host = process.env.VIDEO_MCP_HTTP_HOST || "127.0.0.1";
+  const portRaw = Number(process.env.VIDEO_MCP_HTTP_PORT ?? "3001");
+  const port = Number.isInteger(portRaw) && portRaw >= 1 && portRaw <= 65535
+    ? portRaw
+    : 3001;
+  return { host, port, token: process.env.VIDEO_MCP_HTTP_TOKEN };
 }
 
 /** 把不安全的文件名清洗成可落盘的 slug */

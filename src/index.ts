@@ -46,6 +46,7 @@ import {
   type TransparentFormat,
 } from "./render.js";
 import { idempotencyIdentity } from "./idempotency.js";
+import { capturePageAudio } from "./page-audio.js";
 import { forwardAbort } from "./abort.js";
 import {
   bearerAuthorized,
@@ -54,6 +55,7 @@ import {
   originAllowed,
   parseCsvList,
   positiveNumberEnv,
+  queryTokenAuthorized,
   rateLimitAllowed,
   type RateLimitBucket,
 } from "./http.js";
@@ -70,7 +72,16 @@ import { importAsset, resolveMediaAsset, type MediaAssetFit } from "./media.js";
 import { prepareSubtitleFile, subtitleFileName } from "./subtitles.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
 import { cleanOutputs, formatCleanResult, resolveCleanConfig } from "./cleanup.js";
-import { resolveBaseUrl, resolveLocalPageFile, resolveOutputDir, resolveWorkDir, slugify } from "./env.js";
+import { resolveBaseUrl, resolveHttpConfig, resolveLocalPageFile, resolveOutputDir, resolveWorkDir, slugify } from "./env.js";
+import { discoverDevServer, probeUrl } from "./dev-server.js";
+import { formatIssues, preflightPage, type PreflightResult } from "./next-mcp.js";
+import {
+  getScenePreview,
+  pruneScenePreviews,
+  registerScenePreview,
+  renderScenePreviewPage,
+  sceneInlineFilePath,
+} from "./scene-preview.js";
 import { recoverStatusAfterRestart } from "./recovery.js";
 import { DiskTaskStore } from "./task-store.js";
 import { spawn } from "node:child_process";
@@ -94,6 +105,15 @@ const VERSION = pkg.version;
 interface ResolvedTarget {
   url: string;
   cleanup?: () => Promise<void>;
+}
+
+/** HTTP 服务实际监听配置（CLI --port/--token 优先于环境变量，供工具拼预览链接） */
+let activeHttpServer: { host: string; port: number; token: string } | undefined;
+
+function resolveActiveHttpConfig(): { host: string; port: number; token: string | undefined } {
+  if (activeHttpServer) return activeHttpServer;
+  const envConfig = resolveHttpConfig();
+  return { host: envConfig.host, port: envConfig.port, token: envConfig.token };
 }
 
 /** 把「Next.js 路由 / 绝对 URL / 内联 HTML」统一解析成可访问的地址 */
@@ -168,6 +188,29 @@ function toolError(message: string): {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** 编译预检结果压成可读段落：阻断错误、警告、说明各占一块，空的不输出 */
+function formatPreflight(result: PreflightResult): string {
+  const blocks: string[] = [];
+  if (result.blocking.length > 0) {
+    blocks.push(`编译错误 ${result.blocking.length} 条：\n${formatIssues(result.blocking).join("\n")}`);
+  }
+  if (result.warnings.length > 0) {
+    blocks.push(`编译警告 ${result.warnings.length} 条（不阻断渲染）：\n${formatIssues(result.warnings, 3).join("\n")}`);
+  }
+  for (const note of result.notes) blocks.push(note);
+  return blocks.join("\n");
+}
+
+/** 预检失败时给 agent 的下一步：先改代码再出片，别去调渲染参数 */
+function preflightFailure(result: PreflightResult, url: string): string {
+  return (
+    `❌ 页面编译不通过，已提前中止，未启动浏览器、未采集任何帧：${url}\n` +
+    `${formatPreflight(result)}\n` +
+    `请先修掉上面的编译错误（或让 dev server 的报错消失）再重试；` +
+    `确实要绕过预检可以设置 VIDEO_MCP_SKIP_PREFLIGHT=1。`
+  );
 }
 
 /* ------------------------------ 渲染任务队列 ------------------------------ */
@@ -657,6 +700,11 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
 
   if (command === "still") {
     const target = path.join(outputDir, `${slugify(name)}-${Date.now()}.png`);
+    const stillPreflight = await preflightPage(url);
+    if (stillPreflight.blocking.length > 0) {
+      console.error(preflightFailure(stillPreflight, url));
+      return 1;
+    }
     await captureStill(
       { url, width, height, outPath: target, waitSelector, hideSelectors: [".nextjs-badge"] },
       asNumber("at") ?? 0,
@@ -762,6 +810,15 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
     return 2;
   }
   const ext = transparent ? "webm" : "mp4";
+  // 编译预检（放在预算检查之后、建目录之前）：编译不过就一个帧都不采
+  {
+    const cliPreflight = await preflightPage(url);
+    if (cliPreflight.blocking.length > 0) {
+      console.error(preflightFailure(cliPreflight, url));
+      return 1;
+    }
+    for (const note of cliPreflight.notes) console.error(`[mcp-video] 预检：${note}`);
+  }
   const outputPaths = cliSizes.map((s) =>
     path.join(outputDir, `${slugify(name)}${s.tag ? `-${s.tag}` : ""}-${stamp}.${ext}`),
   );
@@ -831,6 +888,41 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
     fadeOut: asNumber("audio-fade-out"),
     loudnorm: flags["no-loudnorm"] ? false : asNumber("loudnorm"),
   };
+
+  // 页面自己用 Web Audio 合成的音效：和 MCP 工具同一条离线渲染路径。
+  // 显式 --audio 仍是主音轨，页面音效降级为 0 秒起播的附加轨道。
+  let cliPageAudioPath: string | undefined;
+  if (flags["page-audio"]) {
+    const pageAudioOut = path.join(resolveWorkDir(), `pageaudio-cli-${stamp}.wav`);
+    try {
+      const captured = await capturePageAudio({
+        url,
+        width,
+        height,
+        durationSec,
+        fps,
+        startOffsetSec: asNumber("start-offset"),
+        waitSelector,
+        outPath: pageAudioOut,
+      });
+      cliPageAudioPath = captured.path;
+      console.error(`[mcp-video] 页面音效 ${captured.durationSec.toFixed(3)}s → ${captured.path}`);
+    } catch (err) {
+      console.error(`❌ 页面音效抓取失败：${errorMessage(err)}`);
+      return 3;
+    }
+  }
+  if (cliPageAudioPath) {
+    if (cliAudio.audioPath) {
+      cliTracks = [
+        ...cliTracks,
+        { path: cliPageAudioPath, atSec: 0, volume: asNumber("page-audio-volume") ?? 1 },
+      ];
+      cliAudio.tracks = cliTracks;
+    } else {
+      cliAudio.audioPath = cliPageAudioPath;
+    }
+  }
   const cliProgress = (done: number, total: number) => {
     if (done % Math.max(1, Math.round(total / 10)) !== 0 && done !== total) return;
     console.error(`  采集 ${done}/${total} 帧`);
@@ -972,6 +1064,9 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
       await fs.rm(framesDir, { recursive: true, force: true }).catch(() => undefined);
     }
     await fs.rm(subtitleDir, { recursive: true, force: true }).catch(() => undefined);
+    if (cliPageAudioPath && !flags["keep-frames"]) {
+      await fs.rm(cliPageAudioPath, { force: true }).catch(() => undefined);
+    }
   }
 }
 
@@ -986,7 +1081,7 @@ const server = new McpServer(
     instructions: [
       "把 Next.js 页面渲染成 MP4 的服务。出片流程固定为三步：",
       "0. 出片报错、或换到新机器第一次用，先跑 doctor 自检环境（ffmpeg 滤镜/编码器、浏览器、目录可写、页面服务），它会把修复建议一起给出来；",
-      "1. check_dev_server 确认 http://localhost:3000 在跑（没跑先 npm run dev）；",
+      "1. check_dev_server 确认页面服务在跑（地址优先取 VIDEO_MCP_BASE_URL，其次读项目里的 .next/dev/lock，next 换过端口也能自动跟上；都没有才用 http://localhost:3000）。它同时会做一次编译预检，编译错误会逐条列出来；",
       "2. render_still 出一帧让用户确认构图；",
       "3. render_video 出片，超时返回 jobId 时用 get_render 轮询，成片在 renders 目录，可用 list_renders 找。",
       "渲染默认单任务串行（并发上限可配），后提交的会排队；不想等了用 cancel_render 取消。",
@@ -1421,43 +1516,178 @@ server.registerTool(
   "check_dev_server",
   {
     title: "检查 Next.js 服务是否可渲染",
-    description: "渲染前先确认 Next.js 服务在跑。返回目标地址、HTTP 状态和处理建议。",
+    description:
+      "渲染前先确认 Next.js 服务在跑，并顺手做一次编译预检。地址优先取 VIDEO_MCP_BASE_URL，其次读项目里的 .next/dev/lock（next 换过端口也能跟上），最后才用 http://localhost:3000。编译错误会逐条列出来。",
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
     inputSchema: {
       page: z.string().optional().describe("要检查的路由或完整 URL，默认根路由 /（本地文件用 file:/// 绝对地址）"),
     },
   },
   async ({ page }) => {
-    const base = resolveBaseUrl();
+    const dev = discoverDevServer();
     let target: ResolvedTarget;
     try {
       target = await resolveTarget({ page: page ?? "/" });
     } catch (err) {
       return toolError(`❌ 参数不合法：${errorMessage(err)}`);
     }
-    const started = Date.now();
+
+    const where =
+      dev.source === "lock" && dev.lock
+        ? `（地址来自 ${dev.lock.lockPath}，pid ${dev.lock.pid}）`
+        : dev.source === "env"
+          ? "（地址来自 VIDEO_MCP_BASE_URL）"
+          : "（默认地址，未发现存活的 dev lock）";
+
     try {
-      const res = await fetch(target.url, { redirect: "follow" });
-      const ms = Date.now() - started;
+      const probed = await probeUrl(target.url, 5_000);
+      if (!probed.ok) {
+        await target.cleanup?.();
+        return toolError(
+          `⚠️ 服务有响应但状态异常：${target.url}（HTTP ${probed.status ?? "?"}，${probed.ms}ms）${where}\n` +
+            `请确认路由存在，或换一个 page 参数。`,
+        );
+      }
+
+      const preflight = await preflightPage(target.url);
+      const preflightText = formatPreflight(preflight);
+      const header = preflight.blocking.length > 0
+        ? `❌ 编译不通过：${target.url}（HTTP ${probed.status}，${probed.ms}ms）${where}`
+        : `✅ 可渲染：${target.url}（HTTP ${probed.status}，${probed.ms}ms）${where}`;
+      const tail = preflight.blocking.length > 0
+        ? "先修编译错误，再调 render_video；绕过预检可用 VIDEO_MCP_SKIP_PREFLIGHT=1。"
+        : "可以调用 render_video 出片了。";
+
       return {
-        content: [
-          {
-            type: "text",
-            text: res.ok
-              ? `✅ 可渲染：${target.url}（HTTP ${res.status}，${ms}ms）\n可以调用 render_video 出片了。`
-              : `⚠️ 服务有响应但状态异常：${target.url}（HTTP ${res.status}）\n请确认路由存在，或换一个 page 参数。`,
+        content: [{ type: "text", text: [header, preflightText, tail].filter(Boolean).join("\n") }],
+        ...(preflight.blocking.length > 0 ? { isError: true as const } : {}),
+        structuredContent: {
+          url: target.url,
+          status: probed.status,
+          ms: probed.ms,
+          baseUrlSource: dev.source,
+          appDir: dev.appDir,
+          devServerPid: dev.lock?.pid,
+          preflight: {
+            status: preflight.status,
+            route: preflight.route,
+            blocking: preflight.blocking.length,
+            warnings: preflight.warnings.length,
           },
-        ],
+          ...(dev.note ? { note: dev.note } : {}),
+        },
       };
     } catch (err) {
+      const base = resolveBaseUrl();
       return toolError(
-        `❌ 连不上 ${target.url}：${errorMessage(err)}\n` +
+        `❌ 连不上 ${target.url}：${errorMessage(err)}${where}\n` +
           `请在项目根目录执行 \`npm run dev\`（或 \`npm run build && npm start\`）后重试。` +
-          `\n基础地址可用环境变量 VIDEO_MCP_BASE_URL 覆盖（当前 ${base}）。`,
+          `\n当前解析出的地址是 ${base}（可用 VIDEO_MCP_BASE_URL 覆盖）。` +
+          (dev.note ? `\n${dev.note}` : ""),
       );
     } finally {
       await target.cleanup?.();
     }
+  },
+);
+
+server.registerTool(
+  "preview_scene",
+  {
+    title: "导出前预览源页面（Web 预览）",
+    description:
+      "正式渲染前先把 Next.js 页面 / 任意 URL / 内联 HTML 挂到本地 Web 预览页，按目标画幅框住画面，可拖时间轴调用页面 window.__seek(tMs) 逐帧定位。只查看画面，不采集帧、不编码、不产生成片；确认满意后再调 render_video / render_storyboard 出片。预览会话约 30 分钟过期，落地的临时 HTML 会自动清理。",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      page: z
+        .string()
+        .optional()
+        .describe(
+          "页面地址：Next.js 路由（如 /render/demo，拼到 BASE_URL）、完整 URL（http/https）、本地文件（file:/// 绝对地址或能落到真实文件的路径）。与 html 二选一。",
+        ),
+      html: z.string().optional().describe("内联 HTML 源码，适合快速试画面，不用改项目代码。"),
+      size: z
+        .enum(["vertical", "square", "landscape", "portrait"])
+        .optional()
+        .describe("尺寸预设：vertical=1080x1920、square=1080x1080、landscape=1920x1080、portrait=1080x1350。默认 vertical。"),
+      width: z.number().int().min(64).max(4096).optional().describe("自定义宽度，需与 height 同时给"),
+      height: z.number().int().min(64).max(4096).optional().describe("自定义高度，需与 width 同时给"),
+      durationSec: z.number().min(0.2).max(180).optional().describe("预览时长（秒），默认 6，仅用于时间轴刻度"),
+      fps: z.number().int().min(1).max(60).optional().describe("帧率，默认 30，仅用于时间轴步进"),
+      startOffsetSec: z.number().min(0).max(3600).optional().describe("预览起始秒数，默认 0，打开后先定位到该时刻"),
+    },
+  },
+  async (args) => {
+    let target: ResolvedTarget;
+    try {
+      target = await resolveTarget(args);
+    } catch (err) {
+      return toolError(`❌ 参数不合法：${errorMessage(err)}`);
+    }
+
+    const { width, height } = resolveViewport(args.size, args.width, args.height);
+    const durationSec = args.durationSec ?? 6;
+    const fps = args.fps ?? 30;
+    const startOffsetSec = args.startOffsetSec ?? 0;
+    const servedInline = /^file:/i.test(target.url);
+
+    const scene = registerScenePreview({
+      targetUrl: target.url,
+      servedInline,
+      width,
+      height,
+      durationSec,
+      fps,
+      startOffsetSec,
+      cleanup: target.cleanup,
+    });
+
+    const httpConfig = resolveActiveHttpConfig();
+    let previewUrl: string | undefined;
+    if (httpConfig.token) {
+      previewUrl =
+        `http://${httpConfig.host}:${httpConfig.port}/scene/${scene.id}` +
+        `?token=${encodeURIComponent(httpConfig.token)}`;
+    }
+
+    const sourceLabel = args.html
+      ? "内联 HTML"
+      : servedInline
+        ? "本地文件"
+        : target.url;
+
+    const lines = [
+      `👁️ 场景预览已就绪（不采集帧、不编码）`,
+      `预览 id：${scene.id}`,
+      `画幅：${width}×${height} · 时长 ${durationSec}s · ${fps}fps`,
+      `来源：${sourceLabel}`,
+    ];
+    if (previewUrl) {
+      lines.push(`预览链接：${previewUrl}`);
+    } else {
+      lines.push("⚠️ 当前未以 --http 模式启动（缺少 VIDEO_MCP_HTTP_TOKEN），预览链接不可直接打开；用 --http 启动服务后再查看。");
+    }
+    lines.push("确认画面满意后，再调 render_video / render_storyboard 正式出片。");
+
+    return {
+      content: [{ type: "text", text: lines.join("\n") }],
+      structuredContent: {
+        previewId: scene.id,
+        url: previewUrl,
+        width,
+        height,
+        durationSec,
+        fps,
+        startOffsetSec,
+        sourceUrl: target.url,
+        servedInline,
+      },
+    };
   },
 );
 
@@ -1536,6 +1766,18 @@ server.registerTool(
         .max(16)
         .optional()
         .describe("附加音轨；可用于音效、卡点旁白或分段提示，按 atSec 精确定位"),
+      pageAudio: z
+        .boolean()
+        .optional()
+        .describe(
+          "导出页面里由 Web Audio「代码合成」的音效（不是页面播的 mp3 文件）：开拍前把页面的 AudioContext 换成同长度的离线上下文，拍完一次性离线渲染成一条音轨，采样级对齐、没有录制漂移。没给 audioPath 时它作主音轨；给了 audioPath 时它作为从 0 秒起播的附加音轨参与混音。不填 durationSec 且页面声明了 window.__meta.durationSec 时按页面时长出片。",
+        ),
+      pageAudioVolume: z
+        .number()
+        .min(0)
+        .max(4)
+        .optional()
+        .describe("页面音效的线性增益，默认 1（同时给了 audioPath/audioTracks 时才作为独立轨道生效）"),
       bgmPath: z
         .string()
         .optional()
@@ -1669,9 +1911,20 @@ async function renderVideoCore(
     }
     const { width, height } = resolveViewport(args.size, args.width, args.height);
     const fps = args.fps ?? 30;
+    // 编译预检：放在最前面（dryRun 除外，预估不该摸网络）。
+    // 作用是把「编译报错」从「采了半截帧才发现」提前成「一行错误 + 一个都不采」。
+    // 本地文件、旧版 Next、未开 experimental.mcpServer 都会自动跳过，不卡正常出片。
+    if (!args.dryRun) {
+      const preflight = await preflightPage(target.url);
+      if (preflight.blocking.length > 0) {
+        await target.cleanup?.();
+        return toolError(preflightFailure(preflight, target.url));
+      }
+      for (const note of preflight.notes) console.error(`[mcp-video] 预检：${note}`);
+    }
     // 片长来源优先级：显式 durationSec > 音轨真实时长 > 默认 6 秒。    // 配音/口播片子片长几乎总该等于音轨，让调用方少写一次对不齐的数字。
     let durationSec = args.durationSec;
-    let durationFrom: "explicit" | "audio" | "default" = "explicit";
+    let durationFrom: "explicit" | "audio" | "page" | "default" = "explicit";
     if (durationSec === undefined) {
       if (args.audioPath) {
         try {
@@ -1681,6 +1934,18 @@ async function renderVideoCore(
         } catch (err) {
           return toolError(`❌ 按音轨时长定片长失败：${errorMessage(err)}`);
         }
+      } else if (args.pageAudio) {
+        // 页面音效要覆盖整条时间轴，片长得先定。页面自己声明了时长就信它
+        // （__meta.durationSec / __durationSec），没声明就退回默认 6 秒。
+        const probed = await probePageDuration({
+          url: target.url,
+          width,
+          height,
+          waitSelector: args.waitSelector,
+          hideSelectors: args.hideSelectors,
+        }).catch(() => undefined);
+        durationSec = Math.min(180, probed ?? 6);
+        durationFrom = probed ? "page" : "default";
       } else {
         durationSec = 6;
         durationFrom = "default";
@@ -1794,6 +2059,8 @@ async function renderVideoCore(
     job.done = (async () => {
       const startedAt = Date.now();
       let holdingSlot = false;
+      // 页面音效落在这条 WAV 上，成功/失败都要能清掉
+      let pageAudioPath: string | undefined;
       try {
         await acquireSlot(controller.signal);
         holdingSlot = true;
@@ -1824,6 +2091,39 @@ async function renderVideoCore(
         const useShards = shardPlan.length > 1;
         const sizeCount = sizeList.length;
         let framesDone = 0;
+
+        // 页面音效：只抓一次，所有尺寸/所有分片共用同一条音轨（声音不随视口尺寸变）。
+        // 它和画面是同一条时间轴的离线渲染，所以采样级对齐，不需要再做偏移补偿。
+        if (args.pageAudio) {
+          const pageAudioOut = path.join(resolveWorkDir(), `pageaudio-${id}.wav`);
+          try {
+            const captured = await capturePageAudio({
+              url: target.url,
+              width,
+              height,
+              durationSec,
+              fps,
+              startOffsetSec: args.startOffsetSec,
+              waitSelector: args.waitSelector,
+              hideSelectors: args.hideSelectors,
+              outPath: pageAudioOut,
+              signal: controller.signal,
+            });
+            pageAudioPath = captured.path;
+            console.error(`[mcp-video] ${id} 页面音效 ${captured.durationSec.toFixed(3)}s → ${captured.path}`);
+          } catch (err) {
+            throw new Error(`页面音效抓取失败：${errorMessage(err)}`, { cause: err });
+          }
+        }
+        // 页面音效与显式音轨共存：显式音轨仍是主音轨，页面音效降级为 0 秒起播的附加轨道
+        const effectiveTracks =
+          pageAudioPath && args.audioPath
+            ? [
+                ...(args.audioTracks ?? []),
+                { path: pageAudioPath, atSec: 0, volume: args.pageAudioVolume ?? 1 },
+              ]
+            : args.audioTracks;
+        const effectiveAudioPath = args.audioPath ?? pageAudioPath;
 
         for (let si = 0; si < sizeList.length; si += 1) {
           const { width: w, height: h, tag } = sizeList[si];
@@ -1882,7 +2182,7 @@ async function renderVideoCore(
             crf: args.crf,
             complianceLabel: args.compliance?.labelText,
             transparent: args.transparent,
-            audioPath: args.audioPath,
+            audioPath: effectiveAudioPath,
             audioVolume: args.audioVolume,
             bgmPath: args.bgmPath,
             bgmVolume: args.bgmVolume,
@@ -1892,7 +2192,7 @@ async function renderVideoCore(
             loudnorm: args.loudnorm,
             audioDurationSec: durationSec,
             subtitleFile: sizeSubtitle,
-            tracks: args.audioTracks,
+            tracks: effectiveTracks,
           };
           const shardDirForSize = `${shardDir}${suffix}`;
           const stepStart = Date.now();
@@ -1915,9 +2215,9 @@ async function renderVideoCore(
                 height: h,
               },
               audio: {
-                audioPath: args.audioPath,
+                audioPath: effectiveAudioPath,
                 audioVolume: args.audioVolume,
-                tracks: args.audioTracks,
+                tracks: effectiveTracks,
                 bgmPath: args.bgmPath,
                 bgmVolume: args.bgmVolume,
                 bgmDuck: args.duckBgm,
@@ -1952,8 +2252,7 @@ async function renderVideoCore(
           );
         }
 
-        const infos = await Promise.all(outputPaths.map((p) => probeVideo(p)));
-        if (args.compliance) {
+        const infos = await Promise.all(outputPaths.map((p) => probeVideo(p)));        if (args.compliance) {
           const compliance = args.compliance;
           await Promise.all(
             outputPaths.map((p) =>
@@ -1995,9 +2294,12 @@ async function renderVideoCore(
         }
       } finally {
         if (holdingSlot) releaseSlot();
-        // 字幕中间文件与分片分段跟着帧一起收掉
+        // 字幕中间文件、分片分段、页面音效 WAV 跟着帧一起收掉
         await fs.rm(subtitleDir, { recursive: true, force: true }).catch(() => undefined);
         await fs.rm(shardDir, { recursive: true, force: true }).catch(() => undefined);
+        if (!args.keepFrames && pageAudioPath) {
+          await fs.rm(pageAudioPath, { force: true }).catch(() => undefined);
+        }
         await target.cleanup?.();
         detachAbort();
         await persistJob(job);
@@ -2028,7 +2330,7 @@ async function renderVideoCore(
             text:
               `⏳ ${queued ? "已排队" : "已开始渲染"}，任务 id：${id}\n` +
               (queued ? `前面还有 ${queuedCount()} 个任务（并发上限 ${MAX_CONCURRENT}）\n` : "") +
-              `参数 ${width}x${height} · ${fps}fps · ${durationSec}s（约 ${Math.round(durationSec * fps)} 帧${durationFrom === "audio" ? "，时长取自音轨" : ""}）\n` +
+              `参数 ${width}x${height} · ${fps}fps · ${durationSec}s（约 ${Math.round(durationSec * fps)} 帧${durationFrom === "audio" ? "，时长取自音轨" : durationFrom === "page" ? "，时长取自页面声明" : ""}）\n` +
               `稍后调用 get_render（jobId: ${id}）查询结果；不想等了就用 cancel_render 取消。`,
           },
         ],
@@ -2045,7 +2347,8 @@ async function renderVideoCore(
           type: "text",
           text:
             `${jobSummary(job)}\n` +
-            `音轨：${args.audioPath ?? (args.bgmPath ? "仅 BGM" : "无")} · 字幕：${subtitleFile ? "已烧录" : "无"}` +
+            `音轨：${args.audioPath ?? (args.bgmPath ? "仅 BGM" : args.pageAudio ? "页面音效（Web Audio 离线渲染）" : "无")} · 字幕：${subtitleFile ? "已烧录" : "无"}` +
+            (args.pageAudio && args.audioPath ? " · 另含页面音效轨" : "") +
             (args.transparent ? " · 透明底 webm（VP9 alpha）" : "") +
             ((args.shards ?? 1) > 1 ? ` · ${args.shards} 分片并行` : "") +
             (sizeList.length > 1 ? ` · ${sizeList.length} 份比例：${sizeList.map((s) => `${s.width}x${s.height}`).join(" / ")}` : ""),
@@ -2088,6 +2391,10 @@ server.registerTool(
               .optional()
               .describe("该段从页面动画的第几秒开始截，省略时续切模式下自动累计，多页模式下为 0"),
             audioPath: z.string().optional().describe("该段音轨绝对路径"),
+            pageAudio: z
+              .boolean()
+              .optional()
+              .describe("导出该段页面里 Web Audio 合成的音效（需同时给 durationSec）；与 audioPath 互斥，同时给时以 audioPath 为准"),
             waitSelector: z.string().optional(),
             hideSelectors: z.array(z.string()).optional(),
             note: z.string().optional().describe("该段说明，只用于回执，如「开场标题」"),
@@ -2234,7 +2541,7 @@ server.registerTool(
       if (!seg.audioPath) {
         return toolError(
           `❌ 第 ${i + 1} 段既没给 durationSec，也没给 audioPath，无法确定这一段多长。\n` +
-            `配音片给 audioPath（自动按音轨时长）；纯画面片给 durationSec。`,
+            `配音片给 audioPath（自动按音轨时长）；纯画面片给 durationSec；页面音效（pageAudio）也必须显式给 durationSec。`,
         );
       }
       try {
@@ -2285,6 +2592,26 @@ server.registerTool(
         `❌ 渲染预算不足：预计耗时 ${storyboardEstimate.estimatedSeconds}s，上限 ${storyboardBudgetSeconds}s。`,
       );
     }
+    // 分镜的每一段都可能是不同页面：去重后逐个预检，把编译错误一次性报全，
+    // 不要让用户在看到「第 3 段失败」之后才知道第 1 段就是坏的。
+    {
+      const pages = new Set<string>();
+      for (const seg of segs) if (seg.page) pages.add(seg.page);
+      if (args.page) pages.add(args.page);
+      const base = resolveBaseUrl();
+      const failures: string[] = [];
+      for (const page of pages) {
+        const url = /^https?:/i.test(page)
+          ? page
+          : page.startsWith("file:") || page.startsWith("data:")
+            ? ""
+            : `${base}${page.startsWith("/") ? page : `/${page}`}`;
+        if (!url) continue;
+        const preflight = await preflightPage(url);
+        if (preflight.blocking.length > 0) failures.push(preflightFailure(preflight, url));
+      }
+      if (failures.length > 0) return toolError(failures.join("\n\n"));
+    }
     const stamp = Date.now();
     const id = `sb${stamp.toString(36)}`;
     const outputPath = path.join(
@@ -2322,7 +2649,7 @@ server.registerTool(
         // 流水线模式不再由 captureFrames 顺带建目录，分段成片的父目录得自己建
         await fs.mkdir(workRoot, { recursive: true });
         if (args.page || args.html || args.assetPath) globalTarget = await resolveTarget(args);
-        const hasSegmentAudio = segs.some((s) => Boolean(s.audioPath));
+        const hasSegmentAudio = segs.some((s) => Boolean(s.audioPath) || Boolean(s.pageAudio));
 
         const segmentFiles: string[] = [];
         let cumulative = 0;
@@ -2354,6 +2681,29 @@ server.registerTool(
           }
 
           try {
+            // 该段的页面音效：段内时间轴 = 页面 [startOffsetSec, startOffsetSec+durationSec]，
+            // 采集时按同一窗口离线渲染，拼起来正好是整片一条连续音轨
+            let segAudioPath = seg.audioPath;
+            if (seg.pageAudio && !seg.audioPath) {
+              const segPageAudio = path.join(workRoot, `pageaudio-seg-${i + 1}.wav`);
+              const captured = await capturePageAudio({
+                url: target.url,
+                width,
+                height,
+                durationSec: seg.durationSec,
+                fps,
+                startOffsetSec,
+                waitSelector: seg.waitSelector,
+                hideSelectors: seg.hideSelectors,
+                outPath: segPageAudio,
+                signal: controller.signal,
+              });
+              segAudioPath = captured.path;
+              console.error(
+                `[mcp-video] ${id} 第 ${i + 1} 段页面音效 ${captured.durationSec.toFixed(3)}s`,
+              );
+            }
+
             // 每段同样走"边采边编"：分段越多省得越多，且不再往磁盘堆几百 MB 帧
             const segPipeline = (args.workers ?? 1) <= 1 && !args.keepFrames;
             const segCapture = {
@@ -2396,9 +2746,9 @@ server.registerTool(
               outputPath: segOutput,
               crf: args.crf,
               complianceLabel: args.compliance?.labelText,
-              audioPath: seg.audioPath,
+              audioPath: segAudioPath,
               audioVolume: args.audioVolume,
-              silenceSec: hasSegmentAudio && !seg.audioPath ? seg.durationSec : undefined,
+              silenceSec: hasSegmentAudio && !segAudioPath ? seg.durationSec : undefined,
               trimSec: seg.durationSec,
               // 分镜逐段不做淡入淡出：每段都淡一下，成片会一段一顿
               audioFadeIn: 0,
@@ -2538,7 +2888,8 @@ server.registerTool(
       .map(
         (s, i) =>
           `${i + 1}. ${s.note ?? s.page ?? (s.html ? "内联 HTML" : s.assetPath ? `素材 ${path.basename(s.assetPath)}` : "续切")} · ${s.durationSec}s` +
-          (audioDriven[i] ? "（音轨）" : ""),
+          (audioDriven[i] ? "（音轨）" : "") +
+          (s.pageAudio && !s.audioPath ? "（页面音效）" : ""),
       )
       .join("\n");
     const transitionNote =
@@ -3109,6 +3460,13 @@ server.registerTool(
     const { width, height } = resolveViewport(args.size, args.width, args.height);
     const stillPath = path.join(resolveOutputDir(), `${slugify(args.name ?? "still")}-${Date.now()}.png`);
 
+    // 静帧常是出片前的第一枪，编译预检同样提前在这里做
+    const stillPreflight = await preflightPage(target.url);
+    if (stillPreflight.blocking.length > 0) {
+      await target.cleanup?.();
+      return toolError(preflightFailure(stillPreflight, target.url));
+    }
+
     try {
       await captureStill(
         {
@@ -3469,7 +3827,7 @@ server.registerPrompt(
               `帮我做一个 ${sec} 秒的竖版短视频，主题：${topic}`,
               "",
               "按这个顺序做，不要跳步：",
-              "1. `check_dev_server` 确认 localhost:3000 在跑；没跑就提示我先 `npm run dev`，不要自己乱改项目。",
+              "1. `check_dev_server` 确认页面服务在跑（它会自己读 .next/dev/lock 找端口，并做一次编译预检）；连不上就提示我先 `npm run dev`，不要自己乱改项目。",
               "2. 用 `render_still`（size=vertical）先出一帧关键画面给我看，我确认后再继续。",
               "3. 用 `render_video` 出片：size=vertical、fps=30、durationSec=" +
                 sec +
@@ -3683,7 +4041,12 @@ async function startHttpServer(args: {
         res.end(JSON.stringify({ ok: true, name: "mcp-video", version: VERSION }));
         return;
       }
-      if (!url.pathname.startsWith("/mcp") && !url.pathname.startsWith("/preview/") && !url.pathname.startsWith("/assets/")) {
+      if (
+        !url.pathname.startsWith("/mcp") &&
+        !url.pathname.startsWith("/preview/") &&
+        !url.pathname.startsWith("/assets/") &&
+        !url.pathname.startsWith("/scene/")
+      ) {
         res.writeHead(404, { "content-type": "application/json", ...cors });
         res.end(JSON.stringify({ error: "Not found" }));
         return;
@@ -3709,13 +4072,67 @@ async function startHttpServer(args: {
         }));
         return;
       }
-      if (!bearerAuthorized(req.headers.authorization, args.token)) {
+      const authorized =
+        bearerAuthorized(req.headers.authorization, args.token) ||
+        queryTokenAuthorized(req, args.token);
+      if (!authorized) {
         res.writeHead(401, {
           "content-type": "application/json",
           "www-authenticate": "Bearer",
           ...cors,
         });
         res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+
+      if (url.pathname.startsWith("/scene/")) {
+        if (req.method !== "GET") {
+          res.writeHead(405, { allow: "GET" });
+          res.end();
+          return;
+        }
+        const rest = decodeURIComponent(url.pathname.slice("/scene/".length));
+        const parts = rest.split("/").filter(Boolean);
+        const sceneId = parts[0] ?? "";
+        const sub = parts[1] ?? "";
+        if (!/^[A-Za-z0-9_-]+$/.test(sceneId) || parts.length > 2) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Invalid scene id" }));
+          return;
+        }
+        const scene = getScenePreview(sceneId);
+        if (!scene) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Preview not found or expired" }));
+          return;
+        }
+        if (sub === "page") {
+          const filePath = sceneInlineFilePath(scene);
+          if (!filePath || !fsSync.existsSync(filePath)) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "Inline page missing" }));
+            return;
+          }
+          const html = await fs.readFile(filePath, "utf8");
+          res.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            ...cors,
+          });
+          res.end(html);
+          return;
+        }
+        if (sub !== "") {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Not found" }));
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          ...cors,
+        });
+        res.end(renderScenePreviewPage(scene));
         return;
       }
 
@@ -3859,6 +4276,8 @@ async function startHttpServer(args: {
     });
   });
 
+  activeHttpServer = { host: args.host, port: args.port, token: args.token };
+
   await new Promise<void>((resolve, reject) => {
     httpServer.once("error", reject);
     httpServer.listen(args.port, args.host, () => {
@@ -3874,9 +4293,13 @@ async function startHttpServer(args: {
   // 长期运行的 HTTP 服务需要定期清理过期任务/幂等键，否则目录会无限堆积
   const pruneTimer = setInterval(() => void pruneJobRecords(), 6 * 3600 * 1000);
   pruneTimer.unref();
+  // 预览会话 TTL 较短（30 分钟），单独用短周期清理并回收落地的临时 HTML
+  const scenePruneTimer = setInterval(() => void pruneScenePreviews(), 5 * 60 * 1000);
+  scenePruneTimer.unref();
 
   const shutdown = async () => {
     clearInterval(pruneTimer);
+    clearInterval(scenePruneTimer);
     await transport.close();
     await server.close();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
@@ -3985,7 +4408,11 @@ async function main() {
         "  node dist/index.js clean --dry-run    （清理配额演练：先看会删什么）",
         "  node dist/index.js clean              （按 配额/保留天数 真删，保底留最新 10 个）",
         "",
-        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --sizes(vertical,square,landscape 逗号分隔，多比例一次出) --transparent(透明底) --transparent-format(webm/hevc；hevc 未验证会拒绝) --name --out-dir --crf --audio --volume --audio-tracks('[{\"path\":\"...\",\"atSec\":2.5,\"volume\":0.8}]') --bgm --bgm-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --shards(默认自动，给 1 强制单进程) --frame-sync(single/double，默认 single) --subtitles --subtitle-font --compliance-label(AI生成内容) --wait-selector --workers --keep-frames --dry-run --budget-bytes --budget-seconds",
+        "  说明：preview_scene 工具、/scene/<id> 源页面预览与 /preview/<jobId> 成片预览",
+        "        都挂在常驻 HTTP 服务上，仅 MCP / HTTP 形态可用；CLI 没有预览子命令，",
+        "        命令行核对画面用 still --at <秒> 出静帧。",
+        "",
+        "命令行的 render 参数：--page --duration(秒 / auto=页面声明 / audio=音轨时长) --fps --size --sizes(vertical,square,landscape 逗号分隔，多比例一次出) --transparent(透明底) --transparent-format(webm/hevc；hevc 未验证会拒绝) --name --out-dir --crf --audio --volume --audio-tracks('[{\"path\":\"...\",\"atSec\":2.5,\"volume\":0.8}]') --bgm --bgm-volume --page-audio(导出页面 Web Audio 合成的声音) --page-audio-volume --audio-fade-in --audio-fade-out --no-duck --loudnorm(-14) --no-loudnorm --shards(默认自动，给 1 强制单进程) --frame-sync(single/double，默认 single) --subtitles --subtitle-font --compliance-label(AI生成内容) --wait-selector --workers --keep-frames --dry-run --budget-bytes --budget-seconds",
         "命令行的 poster 参数：--video --at --format(png/jpg) --name --out-dir",
         "命令行的 clean 参数：--dry-run --quota-gb --days --keep-latest --json",
         "",

@@ -217,7 +217,7 @@ const FREEZE_STYLE = `
   nextjs-portal, [data-nextjs-toast], [data-next-badge-root], #__next-build-watcher { display: none !important; }
 `;
 
-async function launchBrowser(): Promise<Browser> {
+export async function launchBrowser(): Promise<Browser> {
   return chromium.launch({
     executablePath: resolveBrowserPath(),
     headless: true,
@@ -237,18 +237,27 @@ async function launchBrowser(): Promise<Browser> {
   });
 }
 
-async function preparePage(
+export async function preparePage(
   browser: Browser,
   opts: Pick<
     CaptureOptions,
     "url" | "width" | "height" | "waitSelector" | "readyTimeoutMs" | "idleTimeoutMs" | "hideSelectors" | "transparent"
-  >,
+  > & {
+    /** 页面脚本执行前注入的一段初始化代码（page-audio 用它拦截 AudioContext） */
+    initScript?: string;
+  },
 ): Promise<Page> {
   const page = await browser.newPage({
     viewport: { width: opts.width, height: opts.height },
     deviceScaleFactor: 1,
     reducedMotion: "no-preference",
   });
+
+  // 必须在 goto 之前注入：页面的音频代码通常在模块加载/首次渲染时就建好了图，
+  // 晚一步注入就只能干看，拦不到 AudioContext。
+  if (opts.initScript) {
+    await page.addInitScript({ content: opts.initScript });
+  }
 
   const timeout = opts.readyTimeoutMs ?? 45_000;
   // 就绪判定分两段：

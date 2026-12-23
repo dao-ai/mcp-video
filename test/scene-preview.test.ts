@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { describe, it } from "node:test";
+import {
+  getScenePreview,
+  registerScenePreview,
+  renderScenePreviewPage,
+  sceneFrameSrc,
+  sceneInlineFilePath,
+  pruneScenePreviews,
+  SCENE_PREVIEW_TTL_MS,
+} from "../src/scene-preview.js";
+
+const inlineFile = path.join(os.tmpdir(), "inline-123.html");
+const baseInput = {
+  targetUrl: pathToFileURL(inlineFile).href,
+  servedInline: true,
+  width: 1080,
+  height: 1920,
+  durationSec: 6,
+  fps: 30,
+  startOffsetSec: 0,
+};
+
+describe("scene preview session", () => {
+  it("注册后可按 id 取回会话", () => {
+    const scene = registerScenePreview(baseInput);
+    const found = getScenePreview(scene.id);
+    assert.ok(found);
+    assert.equal(found?.width, 1080);
+    assert.equal(found?.height, 1920);
+    assert.equal(found?.durationSec, 6);
+  });
+
+  it("内联/本地文件走同源 /page 下发，外部站点嵌原地址", () => {
+    const inline = registerScenePreview(baseInput);
+    assert.equal(sceneFrameSrc(inline), `/scene/${inline.id}/page`);
+
+    const external = registerScenePreview({
+      ...baseInput,
+      targetUrl: "https://example.com/render/demo",
+      servedInline: false,
+    });
+    assert.equal(sceneFrameSrc(external), "https://example.com/render/demo");
+  });
+
+  it("把 file:// 目标解析回磁盘路径", () => {
+    const scene = registerScenePreview(baseInput);
+    const filePath = sceneInlineFilePath(scene);
+    assert.equal(filePath, inlineFile);
+
+    const external = registerScenePreview({
+      ...baseInput,
+      targetUrl: "https://example.com/a",
+      servedInline: false,
+    });
+    assert.equal(sceneInlineFilePath(external), undefined);
+  });
+
+  it("预览外壳页带出画幅、时间轴与 iframe", () => {
+    const scene = registerScenePreview(baseInput);
+    const html = renderScenePreviewPage(scene);
+    assert.match(html, /1080×1920/);
+    assert.match(html, /max="6000"/);
+    assert.match(html, /<iframe id="frame"/);
+    assert.match(html, /class="stage"/);
+    assert.match(html, /class="side"/);
+    assert.match(html, /id="restart"/);
+    assert.match(html, /id="playIcon"/);
+    assert.match(html, /id="prevFrame"/);
+    assert.match(html, /id="nextFrame"/);
+    assert.match(html, /\/scene\//);
+    assert.match(html, /window\.__seek/);
+  });
+
+  it("过期会话被清理并回收临时文件", async () => {
+    let cleaned = 0;
+    const scene = registerScenePreview({
+      ...baseInput,
+      cleanup: async () => {
+        await Promise.resolve();
+        cleaned += 1;
+      },
+    });
+    assert.ok(getScenePreview(scene.id));
+    await pruneScenePreviews(Date.now() + SCENE_PREVIEW_TTL_MS + 1);
+    assert.equal(getScenePreview(scene.id), undefined);
+    assert.equal(cleaned, 1);
+  });
+});

@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import type { IncomingMessage } from "node:http";
 
 export function bearerToken(reqAuthorization: string | undefined): string | undefined {
   if (!reqAuthorization) return undefined;
@@ -11,6 +12,25 @@ export function bearerAuthorized(
   expectedToken: string,
 ): boolean {
   const actual = bearerToken(reqAuthorization);
+  if (!actual) return false;
+  const actualBytes = Buffer.from(actual);
+  const expectedBytes = Buffer.from(expectedToken);
+  return (
+    actualBytes.length === expectedBytes.length &&
+    timingSafeEqual(actualBytes, expectedBytes)
+  );
+}
+
+/**
+ * 允许浏览器直接打开的预览链接通过 `?token=` 携带令牌，
+ * 与 Authorization: Bearer 等效校验，避免手动填请求头。
+ */
+export function queryTokenAuthorized(
+  req: IncomingMessage,
+  expectedToken: string,
+): boolean {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const actual = url.searchParams.get("token");
   if (!actual) return false;
   const actualBytes = Buffer.from(actual);
   const expectedBytes = Buffer.from(expectedToken);

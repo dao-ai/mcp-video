@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0d12; overflow: hidden; }
+  #box {
+    width: 240px; height: 240px; margin: 120px auto; border-radius: 24px;
+    background: linear-gradient(135deg, #7c3aed, #22d3ee);
+    display: grid; place-items: center; color: #fff; font: 700 40px/1 system-ui;
+  }
+  #tick { position: absolute; left: 24px; bottom: 24px; color: #e2e8f0; font: 600 28px/1 system-ui; }
+</style>
+</head>
+<body>
+<div id="box">audio</div>
+<div id="tick">0.0s</div>
+<script>
+  // 典型的「代码合成音效」页面：加载时用 Web Audio 把整条音效排好，
+  // 画面由 __seek(ms) 定位。beep 每 0.5 秒一声，共 6 秒。
+  const ctx = new AudioContext();
+  for (let i = 0; i < 12; i += 1) {
+    const t = 0.25 + i * 0.5;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(660 + i * 20, t);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(0.5, t + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.25);
+  }
+
+  const box = document.getElementById("box");
+  const tick = document.getElementById("tick");
+  window.__seek = (ms) => {
+    const p = Math.min(1, ms / 6000);
+    box.style.transform = "translateX(" + (p * 300 - 150) + "px) rotate(" + p * 90 + "deg)";
+    tick.textContent = (ms / 1000).toFixed(1) + "s";
+  };
+  window.__meta = { durationSec: 6 };
+</script>
+</body>
+</html>

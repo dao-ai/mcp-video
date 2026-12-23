@@ -76,6 +76,10 @@ Authorization: Bearer <令牌>
 
 成片预览入口：`/preview/<jobId>`，同一任务的多比例成片可在页面内切换。媒体由 `/assets/<jobId>/<文件名>` 提供，并使用相同 Bearer 鉴权和 HTTP Range 播放。
 
+导出前的源页面预览入口：`/scene/<previewId>`（`preview_scene` 工具生成）。页面按目标画幅框住画面，拖时间轴调用页面 `window.__seek(tMs)` 逐帧定位；内联 / 本地文件由同源 `/scene/<previewId>/page` 下发。预览链接可直接带 `?token=<令牌>` 在浏览器打开（与 Bearer 等效校验），无需手动填请求头；会话约 30 分钟过期，落地的临时 HTML 自动清理。
+
+> **适用形态**：`preview_scene` 工具、`/scene/<id>` 源页面预览和 `/preview/<jobId>` 成片预览都挂在常驻 HTTP 服务上，**仅 MCP / HTTP 形态可用**。纯命令行（`render` / `still` / `poster` 等一次性 CLI 进程）没有对应的预览子命令；CLI 链路核对画面用 `still` 出某一时刻的静帧 PNG/JPG。
+
 支持 MCP Apps 的客户端会收到 `_meta.ui.resourceUri`，并读取 `ui://mcp-video/preview/<jobId>` 的 HTML 资源直接在对话中展示资产状态；不支持 MCP Apps 的客户端仍可使用 HTTP `/preview/<jobId>`。
 
 也可使用 `VIDEO_MCP_HTTP_HOST`、`VIDEO_MCP_HTTP_PORT` 和 `VIDEO_MCP_HTTP_TOKEN` 环境变量。生产部署应只监听受信网络或放在 TLS 反向代理后，未配置至少 16 位令牌时 HTTP 模式不会启动。
@@ -126,7 +130,8 @@ MCP 客户端里也有同名工具 `doctor`，一句「先自检环境」就能�
 
 | 工具 | 作用 |
 | --- | --- |
-| `check_dev_server` | 出片前确认 Next.js 服务在跑，返回状态与建议 |
+| `check_dev_server` | 出片前确认页面服务在跑（自动读 `.next/dev/lock` 找端口）并做一次编译预检，返回状态、编译问题与建议 |
+| `preview_scene` | 导出前 Web 预览源页面：按目标画幅框住画面，拖时间轴调 `window.__seek` 逐帧定位；不采集帧、不编码，满意后再出片 |
 | `render_still` | 截某一时刻的单帧 PNG，用来跟用户确认构图 |
 | `render_video` | 渲染成片。长视频先返回 `jobId`，避免客户端超时 |
 | `render_storyboard` | 分镜批量：多段渲染 + 自动拼接成一条长片 |
@@ -260,6 +265,7 @@ VIDEO_MCP_GENERATOR_ALLOW_PRIVATE=0
 - `durationSec`（默认 6）、`fps`（默认 30）、`startOffsetSec`（从动画第几秒开拍）
 - `audioPath` + `audioVolume`：混入音轨
 - `audioTracks`：附加音轨按片内绝对秒定位，最多 16 条
+- `pageAudio`（+ `pageAudioVolume`）：把页面里 **Web Audio 代码合成**的声音导出成音轨（见下节）
 - `subtitles` / `subtitlesPath`：字幕（SRT/WebVTT 文本或文件），直接烧进画面；`.ass` 原样使用
 - `subtitleFont`：字幕字体名，默认按系统挑中文字体
 - `crf`（默认 18，越小越清晰）、`workers`（默认 1，本机实测并行反而慢）
@@ -371,6 +377,50 @@ node dist/index.js poster --at 3 --format jpg --name cover
 
 分镜 2 段 + 整片音轨走 `muxAudio` 路径：成片 3.00 s，积分响度 −13.5 LUFS（含淡入淡出的能量损失），首段起点 −31.7 dB 确认淡入生效。ducking 单独对照（人声与 BGM 同时在场）：开 duck 总电平 −16.4 dB，关掉 −14.9 dB，BGM 确实被压下去约 3 dB 以上。
 
+## 导出页面里的声音（Web Audio 代码合成）
+
+动画页自己用 `AudioContext` 合成的音效（滴答声、卡点音、氛围铺底），可以跟着画面一起进成片 —— 不用录、不用另存文件，加一个开关就行：
+
+```jsonc
+// render_video
+{ "page": "/render/demo", "durationSec": 6, "pageAudio": true }
+
+// 命令行
+// node dist/index.js render --page /render/demo --duration 6 --page-audio
+```
+
+原理不是"录制"，而是**换时钟**：开拍前注入一段脚本，把页面的 `new AudioContext()` 换成等长的 `OfflineAudioContext`，并让它的 `currentTime` 跟着我们的拍摄时间轴走。页面照原样建节点、照原样 `osc.start(ctx.currentTime + 0.25)`，全部落在同一条离线时间轴上；拍完 `startRendering()` 一次渲出来。所以：
+
+- **采样级对齐**：没有录制漂移，`startOffsetSec` 从动画第 2 秒开拍，声音就从第 2 秒开始；
+- **不需要用户手势**：`OfflineAudioContext` 不受自动播放策略限制，headless 里没有声卡也照跑；
+- **片长自动**：不传 `durationSec` 且页面声明了 `window.__meta.durationSec` 时按页面时长出片；
+- **混音照常**：没给 `audioPath` 时它就是主音轨；给了 `audioPath` 时它降级成 0 秒起播的附加轨道，用 `pageAudioVolume` 调音量，`bgmPath` / ducking / −14 LUFS 归一化全部继续生效。
+
+```jsonc
+// 页面音效 + 旁白 + BGM 三条一起混
+{ "page": "/render/demo", "audioPath": "E:\\vo\\口播.m4a", "pageAudio": true, "pageAudioVolume": 0.6, "bgmPath": "E:\\bgm\\轻快.mp3" }
+
+// 分镜：每段各自导自己的页面音效（段长必须显式给）
+{ "segments": [ { "durationSec": 3, "pageAudio": true }, { "durationSec": 4, "pageAudio": true } ] }
+```
+
+边界（都是有意为之，不硬凑）：
+
+- 页面里 `<audio>` / `new Audio()` **播的文件**不在拦截范围 —— 那是素材不是合成，直接把同一个文件路径传给 `audioPath` 更准更快；
+- 页面若用 `performance.now()` 而不是 `ctx.currentTime` 来排音，节拍会跟着我们喂的虚拟时钟走，可能同一声被叠两次；改成 `ctx.currentTime` 就干净了；
+- `createMediaStreamDestination()` 拿到的是空壳（离线上下文没有真实流）；
+- 抓取要多开一次浏览器，30 fps 的 6 秒片实测约 +2~3 秒；长片步进会抽稀到 1200 步以内。
+
+实测（`test/pages/page-audio.html`，每 0.5 秒一声 660 Hz beep）：
+
+| 用例 | 结果 |
+| --- | --- |
+| `--page-audio` 6 秒片 | 音轨 6.000 s，beep 落在 0.25 s / 0.75 s，间隙 −90 dB |
+| `--start-offset 2 --duration 2` | 窗口对到页面第 2~4 秒，beep 落在片内 0.25 s / 0.75 s |
+| 分镜 2 段 + fade 0.5 s | 成片 3.50 s（2+2−0.5），音轨连续，−6.1 dBFS |
+
+自检脚本：`npm run build && node test/page-audio.mjs`（库级）、`node test/page-audio-render.mjs`（工具级）、`node test/page-audio-storyboard.mjs`（分镜级）。
+
 ## 并发与取消
 
 - **默认同时只跑 1 个任务**：逐帧截图和编码都是整机 CPU，两个并行只会互相拖慢（README 开头的性能表就是这么测出来的）。后提交的任务进队列，回执里直接告诉你「前面还有 N 个任务」。
@@ -457,6 +507,8 @@ node dist/index.js still  --page /render/demo --at 1.5 --name cover     # 出静
 
 `--duration auto` 会先打开页面读它自己声明的 `window.__meta.durationSec`，让页面成为时长的唯一真相；命令结束打印一段 JSON（`output / frames / sizeBytes / elapsedSec`）。参数：`--page --duration --fps --size --sizes --transparent --name --out-dir --crf --audio --volume --bgm --bgm-volume --subtitles --subtitle-font --wait-selector --workers --shards --frame-sync --keep-frames`。`--bgm` 传一条音乐文件即可循环铺满全片，和 `--audio` 混成一条音轨（默认增益 0.25，约比人声低 12dB）。
 
+命令行没有 Web 预览子命令（源页面 / 成片预览只在 MCP / HTTP 形态提供，见上文「适用形态」）；要在 CLI 链路核对构图，用 `still --at <秒>` 出一张静帧看画面。
+
 **`--page` 只有三种合法写法**，其余一律按路由处理：
 
 | 写法 | 例子 | 说明 |
@@ -493,11 +545,43 @@ OpenClaw 接入（Windows 与 WSL 两套）：[docs/mcp-usage.md](docs/mcp-usage
 
 长视频记得给客户端留足超时，例如 Claude Code：`$env:MCP_TIMEOUT=120000`。服务端另有 `waitSec` 兜底，超时会先返回 `jobId`。
 
+## 服务地址：先读 dev lock，再猜 3000
+
+`next dev` 会把自己的 `pid / 端口 / 地址` 写进 `<项目>/.next/dev/lock`（Next.js 16.5+）。本服务按这个顺序决定渲染哪个地址：
+
+1. `VIDEO_MCP_BASE_URL`（显式配置永远最高优先）
+2. `.next/dev/lock` 里记录的地址 —— 但**只有那条记录的进程还活着**才采用。`next dev -p 4100`、端口 3000 被占用后自动换端口、`--hostname 0.0.0.0`，这几种情况都能自动跟上，不用再手配环境变量
+3. 兜底 `http://localhost:3000`
+
+找不到项目时从当前目录逐级向上找，也认得 `<repo>/site` 这种「Next 应用在子目录」的布局；项目位置不在当前目录附近时用 `VIDEO_MCP_NEXT_APP_DIR` 直接指过去。
+
+进程已经退出的 lock 会被当成**残留**处理：回落默认端口，并在 `check_dev_server` 的返回里说明「lock 是残留的、pid 已退出」，不会假装服务在跑。
+
+## 编译预检：先问 dev server，再开浏览器
+
+`render_video` / `render_still` / `render_storyboard` 和 CLI 的 `render` / `still` 在采集之前会先问 dev server 一句「这条路由能编译吗」：
+
+- 走 Next.js 的 `/_next/mcp`，先调 `compile_route`（按 URL path 精确定位路由，返回该路由自己的编译问题），不可用时退回 `get_compilation_issues`（全站模块图，不需要浏览器）
+- 有 **error 级**问题时立刻中止，一个帧都不采，并把 `文件:行:列 + 标题 + 代码帧` 一起返回；warning 只提示、不阻断
+- 路由表里没有这条路由时提示「渲染会得到 404」，但不阻断
+- 端点不可用（旧版 Next、没开开关、网络抖动）一律**静默跳过**，绝不因为预检失败挡住正常出片
+- `VIDEO_MCP_SKIP_PREFLIGHT=1` 可整体关掉；`dryRun` 预估不触发预检
+
+在 `next.config` 里打开端点（只影响 dev，不影响 build 产物）：
+
+```ts
+experimental: { mcpServer: true }
+```
+
+实测（Next 16.5.3 + Turbopack）：正常路由预检 302 ms；故意写一个 `import` 不存在模块的页面，119 ms 就返回 `Module not found` 和出错行，CLI 退出码 1、浏览器一次都没启动。
+
 ## 环境变量
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `VIDEO_MCP_BASE_URL` | `http://localhost:3000` | Next.js 服务地址 |
+| `VIDEO_MCP_BASE_URL` | 读 dev lock，兜底 `http://localhost:3000` | Next.js 服务地址（显式指定时最优先） |
+| `VIDEO_MCP_NEXT_APP_DIR` | 自动向上查找 | 直接指定 Next 项目根（找不到 lock 时用） |
+| `VIDEO_MCP_SKIP_PREFLIGHT` | 未设置 | 设为 `1` 关闭 `/_next/mcp` 编译预检 |
 | `VIDEO_MCP_OUTPUT_DIR` | `./renders` | 成片输出目录 |
 | `VIDEO_MCP_WORK_DIR` | 系统临时目录 | 帧序列临时目录 |
 | `VIDEO_MCP_MAX_CONCURRENCY` | `1` | 同时渲染的任务数上限，超出的排队 |

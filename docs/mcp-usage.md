@@ -34,6 +34,7 @@
 | 想干的事 | 调它 | 关键参数 |
 | --- | --- | --- |
 | 出片前看服务活没活 | `check_dev_server` | `page` |
+| 导出前 Web 预览源页面、拖时间轴定位 | `preview_scene` | `page`/`html`、`size`、`durationSec` |
 | 先看一眼构图对不对 | `render_still` | `page` + `atSec` |
 | 一条片子（≤15s 建议一条过） | `render_video` | `page`/`html`、`durationSec`、`size` |
 | 长片 / 多段拼 / 一次出 30s+ | `render_storyboard` | 顶层 `page` + `segments[]` |
@@ -98,6 +99,7 @@
 - 任一段有 `audioPath`，其余段自动补**等长静音**，拼完音轨不跳
 - 各段统一 48kHz / 立体声 / 同帧率，避免拼接后时长漂移
 - 想要整片一条音轨：各段都不给 `audioPath`，顶层给 `audioPath`
+- 页面自己用 Web Audio 合成的音效：段里写 `"pageAudio": true`（必须同时给 `durationSec`），见 README「导出页面里的声音」
 
 分镜 JSON 的现成模板见 [`examples/storyboard-30s.json`](../examples/storyboard-30s.json)。
 

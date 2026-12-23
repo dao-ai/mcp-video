@@ -54,6 +54,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "test": "tsc -p tsconfig.test.json && node --test --test-reporter=spec \".test-build/test/**/*.test.js\"",
+    "test:page-audio": "npm run build && node test/page-audio.mjs && node test/page-audio-render.mjs && node test/page-audio-storyboard.mjs",
     "e2e": "node test/e2e.mjs",
     "e2e:ci": "node test/ci-smoke.mjs",
     "docker:build": "docker build -t mcp-video:local .",

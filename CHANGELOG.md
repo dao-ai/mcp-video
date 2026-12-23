@@ -8,6 +8,33 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **服务地址自动跟随 `next dev`（`.next/dev/lock`）**：`next dev` 会把 `pid / 端口 / 地址` 写进 `<项目>/.next/dev/lock`，现在优先用它，`VIDEO_MCP_BASE_URL` 仍是最高优先、默认 `http://localhost:3000` 为兜底。`next dev -p 4100`、端口被占用自动换端口、`--hostname 0.0.0.0` 都不再需要手配环境变量。只有 lock 里记录的进程**还活着**才采用；残留 lock 回落默认端口并在 `check_dev_server` 结果里说明「pid 已退出」。从当前目录逐级向上找项目，也认得 `<repo>/site` 这种 Next 应用在子目录的布局；新增 `VIDEO_MCP_NEXT_APP_DIR` 直接指定项目根。新模块 `src/dev-server.ts`。
+- **渲染前的编译预检（`/_next/mcp`）**：`render_video` / `render_still` / `render_storyboard` 与 CLI `render` / `still` 在采集前先问 dev server「这条路由能编译吗」——先 `compile_route`（按 URL path 精确定位，返回该路由自己的问题），不可用时退回 `get_compilation_issues`（全站模块图，不需要浏览器）。有 error 级问题立刻中止，一个帧都不采，并返回 `文件:行:列 + 标题 + 代码帧`；warning 只提示；路由不存在提示「会得到 404」但不阻断。端点未开启（旧版 Next、未开 `experimental.mcpServer`、网络抖动）一律静默跳过，绝不挡住正常出片；`VIDEO_MCP_SKIP_PREFLIGHT=1` 可整体关闭，`dryRun` 不触发。新模块 `src/next-mcp.ts`（JSON 与 SSE 两种传输、按需补 `initialize` 握手）。
+  - `check_dev_server` 同步升级：返回地址来源（env / lock / default）、lock 的 pid、编译预检结论与逐条问题；出现编译错误时 `isError: true`。
+  - 实测（Next 16.5.3 + Turbopack）：正常路由预检 302 ms；故意写 `import` 不存在模块的页面，119 ms 返回 `Module not found` 与出错行，CLI 退出码 1、浏览器一次未启动，修好后同一命令正常出帧。
+- **导出前的 Web 场景预览（`preview_scene`）**：正式渲染前先把 Next.js 页面 / 任意 URL / 内联 HTML 挂到本地预览页，按目标画幅（vertical / square / landscape / portrait 或自定义宽高）框住画面，拖时间轴调用页面 `window.__seek(tMs)` 逐帧定位。只查看源画面，**不采集帧、不编码、不产生成片**；确认满意后再调 `render_video` / `render_storyboard` 出片。预览会话约 30 分钟过期，落地的临时 HTML 自动回收。
+  - HTTP 路由：外壳页 `/scene/<previewId>`，内联 / 本地文件由同源 `/scene/<previewId>/page` 下发（同源才能访问 `contentWindow.__seek`）；外部站点直接嵌原地址。
+  - 预览链接支持 `?token=<令牌>` 在浏览器直接打开，与 `Authorization: Bearer` 等效校验。
+  - 新模块 `src/scene-preview.ts`（会话登记 / 过期清理 / 外壳页生成纯函数），单测 `test/scene-preview.test.ts`。
+  - 外壳页左右分栏：左侧大舞台按可用宽高自适应缩放画面，右侧栏放画幅/时长/帧率信息、时间轴、播放按钮与说明；窄屏（≤860px）自动退回上下结构。
+  - 播放控制为 SVG 图标按钮组：回到开头、播放/暂停、上一帧、下一帧步进；播放/暂停图标随状态切换，步进按帧率折算一帧毫秒数（30fps ≈ 33ms/帧）。
+  - **适用形态**：`preview_scene` 工具、`/scene/<id>` 与 `/preview/<jobId>` 预览都挂在常驻 HTTP 服务上，仅 MCP / HTTP 形态可用；纯 CLI（`render` / `still` / `poster`）无对应预览子命令，CLI 核对画面用 `still` 出静帧。
+
+### 修复
+
+- **预览链接端口 / 令牌跟随命令行参数**：`--port`、`--token` 以前只用于监听，工具拼预览链接时只读环境变量，命令行覆盖端口会拼成默认 3001。现在记录实际监听的 host / port / token 供工具回拼。
+- **同源预览 iframe 子请求继承父页令牌**：内联 / 本地文件走同源 `/scene/<id>/page` 下发时，iframe 子请求不带令牌被 401，预览画面打不开；现在外壳页脚本把父页链接里的 `?token=` 拼到同源子地址，外部 http(s) 站点为绝对地址，不拼本地令牌。
+
+- **导出页面里的 Web Audio 合成声音（`pageAudio`）**：动画页用 `AudioContext` 代码合成的音效，现在能直接跟着画面进成片，不用另存音频文件。做法是**换时钟**而不是录音：页面脚本执行前注入拦截脚本，把 `new AudioContext()` 换成等长的 `OfflineAudioContext`，并让 `currentTime` 跟着拍摄时间轴走；页面照原样建节点、`start(ctx.currentTime + x)`，拍完 `startRendering()` 一次渲成 WAV 交给 ffmpeg。因为跟画面是同一条时间轴，所以是**采样级对齐**：`startOffsetSec` 从第 2 秒开拍，声音就从第 2 秒开始，没有录制漂移。`OfflineAudioContext` 不受自动播放策略限制，headless 无声音设备也能跑。
+  - `render_video`：新增 `pageAudio`、`pageAudioVolume`；不传 `durationSec` 且页面声明了 `window.__meta.durationSec` 时按页面时长出片。没给 `audioPath` 时页面音效作主音轨，给了就降级成 0 秒起播的附加轨道，BGM/ducking/−14 LUFS 照常生效。
+  - `render_storyboard`：每段新增 `pageAudio`，按该段 `durationSec` 与 `startOffsetSec` 各自抓取，拼接后音轨连续；转场链的 `hasAudio` 判定同步跟着走。
+  - CLI：`render --page-audio [--page-audio-volume N]`。
+  - 新模块 `src/page-audio.ts`（拦截脚本 + PCM 分块回传 + WAV 封装 + 窗口裁剪纯函数），`preparePage` 支持 `initScript` 在 `goto` 前注入。
+  - 实测：6 秒页 beep 落在 0.25 s / 0.75 s、间隙 −90 dB；`--start-offset 2 --duration 2` 窗口对齐；分镜 2 段 + fade 0.5 s 成片 3.50 s、音轨连续 −6.1 dBFS。自检脚本 `test/page-audio.mjs`、`test/page-audio-render.mjs`、`test/page-audio-storyboard.mjs`，单测 `test/page-audio.test.ts`。
+  - 边界：页面里 `<audio>` / `new Audio()` 播的文件不在拦截范围（那是素材，直接用 `audioPath`）；页面若用 `performance.now()` 排音会按虚拟时钟重复调度；`createMediaStreamDestination()` 是空壳。
+
 ## [0.14.0] - 2026-12-21
 
 ### 新增
