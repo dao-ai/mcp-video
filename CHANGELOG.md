@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-23
+
 ### 新增
 
 - **服务地址自动跟随 `next dev`（`.next/dev/lock`）**：`next dev` 会把 `pid / 端口 / 地址` 写进 `<项目>/.next/dev/lock`，现在优先用它，`VIDEO_MCP_BASE_URL` 仍是最高优先、默认 `http://localhost:3000` 为兜底。`next dev -p 4100`、端口被占用自动换端口、`--hostname 0.0.0.0` 都不再需要手配环境变量。只有 lock 里记录的进程**还活着**才采用；残留 lock 回落默认端口并在 `check_dev_server` 结果里说明「pid 已退出」。从当前目录逐级向上找项目，也认得 `<repo>/site` 这种 Next 应用在子目录的布局；新增 `VIDEO_MCP_NEXT_APP_DIR` 直接指定项目根。新模块 `src/dev-server.ts`。
