@@ -1075,7 +1075,37 @@ async function runCli(command: "render" | "still" | "poster", argv: string[]): P
 const taskStore = new DiskTaskStore(path.join(resolveWorkDir(), "mcp-tasks"));
 const taskMessageQueue = new InMemoryTaskMessageQueue();
 
-const server = new McpServer(
+/** 输出目录里最新的一个 mp4，给没传路径的抽帧调用兜底 */
+async function latestVideo(): Promise<string | undefined> {
+  try {
+    const dir = resolveOutputDir();
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    const files = await Promise.all(
+      entries
+        .filter((e) => e.isFile() && /\.mp4$/i.test(e.name))
+        .map(async (e) => {
+          const full = path.join(dir, e.name);
+          const stat = await fs.stat(full);
+          return { full, mtime: stat.mtimeMs };
+        }),
+    );
+    files.sort((a, b) => b.mtime - a.mtime);
+    return files[0]?.full;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 构建一个独立的 MCP server 实例。
+ *
+ * 必须是工厂而不是单例：SDK 的 `Server` 只允许初始化一次，而 Streamable HTTP
+ * 每个客户端会话都需要自己的 transport。以前全进程共用一个 transport，第二个
+ * 客户端 initialize 直接 400「Server already initialized」，客户端重启就得重启服务。
+ * 现在 stdio 用一个实例，HTTP 每个会话各建一个。
+ */
+function createMcpServer(): McpServer {
+  const server = new McpServer(
   { name: "mcp-video", version: VERSION },
   {
     instructions: [
@@ -3610,27 +3640,6 @@ server.registerTool(
   },
 );
 
-/** 输出目录里最新的一个 mp4，给没传路径的抽帧调用兜底 */
-async function latestVideo(): Promise<string | undefined> {
-  try {
-    const dir = resolveOutputDir();
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    const files = await Promise.all(
-      entries
-        .filter((e) => e.isFile() && /\.mp4$/i.test(e.name))
-        .map(async (e) => {
-          const full = path.join(dir, e.name);
-          const stat = await fs.stat(full);
-          return { full, mtime: stat.mtimeMs };
-        }),
-    );
-    files.sort((a, b) => b.mtime - a.mtime);
-    return files[0]?.full;
-  } catch {
-    return undefined;
-  }
-}
-
 server.registerTool(
   "extract_frames",
   {
@@ -3972,7 +3981,10 @@ server.registerPrompt(
       },
     ],
   }),
-);
+  );
+
+  return server;
+}
 
 async function readJsonBody(req: IncomingMessage, maxBytes = 10 * 1024 * 1024): Promise<unknown> {
   const chunks: Buffer[] = [];
@@ -4001,10 +4013,35 @@ async function startHttpServer(args: {
   rateLimitMax: number;
   rateLimitWindowMs: number;
 }): Promise<void> {
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: randomUUID,
-  });
-  await server.connect(transport);
+  // 每个客户端会话一套 server + transport：SDK 的 Server 只能初始化一次，
+  // 共用一套时第二个客户端 initialize 会被拒（Server already initialized），
+  // 客户端重启就只能重启服务。按 mcp-session-id 分桶后重连即新会话。
+  const sessions = new Map<
+    string,
+    { server: McpServer; transport: StreamableHTTPServerTransport; lastSeen: number }
+  >();
+  // 客户端不打招呼就断线（进程被杀、网络断）时 transport.onclose 不会触发，
+  // 会话会一直挂在 Map 里。超过这个空闲时长就回收，避免长期运行越攒越多。
+  const SESSION_IDLE_MS = Number(process.env.VIDEO_MCP_SESSION_IDLE_MS ?? 60 * 60 * 1000);
+
+  async function createSession(): Promise<{
+    server: McpServer;
+    transport: StreamableHTTPServerTransport;
+  }> {
+    const sessionServer = createMcpServer();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: randomUUID,
+      onsessioninitialized: (id) => {
+        sessions.set(id, { server: sessionServer, transport, lastSeen: Date.now() });
+      },
+    });
+    transport.onclose = () => {
+      if (transport.sessionId) sessions.delete(transport.sessionId);
+    };
+    await sessionServer.connect(transport);
+    return { server: sessionServer, transport };
+  }
+
   const rateBuckets = new Map<string, RateLimitBucket>();
 
   const httpServer = http.createServer((req, res) => {
@@ -4256,7 +4293,42 @@ async function startHttpServer(args: {
       try {
         let parsedBody: unknown = undefined;
         if (req.method === "POST") parsedBody = await readJsonBody(req);
-        await transport.handleRequest(req, res, parsedBody);
+
+        const headerSessionId = req.headers["mcp-session-id"];
+        const sessionId = Array.isArray(headerSessionId) ? headerSessionId[0] : headerSessionId;
+        const known = sessionId ? sessions.get(sessionId) : undefined;
+
+        // 带已知会话 ID：交给该会话自己的 transport（含 GET 的 SSE 流与 DELETE 关闭）
+        if (known) {
+          known.lastSeen = Date.now();
+          await known.transport.handleRequest(req, res, parsedBody);
+          return;
+        }
+
+        // 没有会话 ID（或 ID 未知，说明服务端已经没有这个会话）且这是 initialize：
+        // 新建一套 server + transport。这就是「客户端重连不用重启服务」的关键路径。
+        const isInitialize =
+          req.method === "POST" &&
+          typeof parsedBody === "object" &&
+          parsedBody !== null &&
+          (parsedBody as { method?: unknown }).method === "initialize";
+        if (isInitialize) {
+          const fresh = await createSession();
+          await fresh.transport.handleRequest(req, res, parsedBody);
+          return;
+        }
+
+        res.writeHead(sessionId ? 404 : 400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          error: {
+            code: -32000,
+            message: sessionId
+              ? "Session not found or expired; send initialize to start a new session"
+              : "Bad Request: expected initialize",
+          },
+          id: null,
+        }));
       } catch (err) {
         if (!res.headersSent) {
           res.writeHead(400, { "content-type": "application/json" });
@@ -4296,12 +4368,27 @@ async function startHttpServer(args: {
   // 预览会话 TTL 较短（30 分钟），单独用短周期清理并回收落地的临时 HTML
   const scenePruneTimer = setInterval(() => void pruneScenePreviews(), 5 * 60 * 1000);
   scenePruneTimer.unref();
+  // 回收长时间没动静的 HTTP 会话（客户端异常退出不会发 DELETE）
+  const sessionSweepTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [id, session] of sessions) {
+      if (now - session.lastSeen < SESSION_IDLE_MS) continue;
+      sessions.delete(id);
+      void session.transport.close().catch(() => undefined);
+      void session.server.close().catch(() => undefined);
+    }
+  }, 10 * 60 * 1000);
+  sessionSweepTimer.unref();
 
   const shutdown = async () => {
     clearInterval(pruneTimer);
     clearInterval(scenePruneTimer);
-    await transport.close();
-    await server.close();
+    clearInterval(sessionSweepTimer);
+    for (const { server: sessionServer, transport } of sessions.values()) {
+      await transport.close().catch(() => undefined);
+      await sessionServer.close().catch(() => undefined);
+    }
+    sessions.clear();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   };
   process.once("SIGINT", () => void shutdown().finally(() => process.exit(0)));
@@ -4450,6 +4537,7 @@ async function main() {
     console.error(`[mcp-video] 启动清理跳过：${errorMessage(err)}`);
   }
   const transport = new StdioServerTransport();
+  const server = createMcpServer();
   await server.connect(transport);
   console.error(`[mcp-video] v${VERSION} 已就绪（stdio）`);
 }

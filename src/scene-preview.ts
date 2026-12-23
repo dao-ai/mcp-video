@@ -156,7 +156,7 @@ code{color:#c7d2fe}
       <input id="timeline" type="range" min="0" max="${maxMs}" step="${stepMs}" value="${startMs}" aria-label="时间轴">
     </div>
     <div class="panel" id="status"></div>
-    <div class="tip">这是导出前的源页面预览，<b>不采集帧、不编码</b>。页面若暴露 <code>window.__seek(tMs)</code>，拖动时间轴可逐帧定位；未暴露时页面按自身动画自动播放。确认满意后再调 <code>render_video</code> / <code>render_storyboard</code> 正式出片。</div>
+    <div class="tip">这是导出前的源页面预览，<b>不采集帧、不编码</b>。页面若暴露 <code>window.__seek(tMs)</code>，拖动时间轴可逐帧定位；未暴露时页面按自身动画自动播放。外部 http(s) 站点与预览壳跨源，浏览器不允许读取 iframe 内部，这种情况下时间轴只改时钟——要逐帧定位请用内联 HTML、<code>file:///</code> 本地文件或同源页面。确认满意后再调 <code>render_video</code> / <code>render_storyboard</code> 正式出片。</div>
   </aside>
 </div>
 <script>
@@ -185,11 +185,20 @@ function layout() {
 window.addEventListener("resize", layout);
 
 function trySeek(ms) {
+  const win = frame.contentWindow;
+  if (!win) return "missing";
+  let fn;
   try {
-    const win = frame.contentWindow;
-    if (win && typeof win.__seek === "function") { win.__seek(ms); return true; }
-  } catch { /* 跨域页面无法访问 */ }
-  return false;
+    fn = win.__seek;
+  } catch {
+    // 读取 contentWindow 的属性抛 SecurityError：源页面与预览壳不同源，
+    // 浏览器不让读 iframe 内部，这时既不能 seek 也无法判断页面到底有没有 __seek
+    return "cross-origin";
+  }
+  if (typeof fn === "function") {
+    try { fn.call(win, ms); return "seekable"; } catch { return "seek-error"; }
+  }
+  return "missing";
 }
 
 const playIcon = document.getElementById("playIcon");
@@ -197,8 +206,23 @@ const ICON_PLAY = "M8 5v14l11-7z";
 const ICON_PAUSE = "M6 5h4v14H6zM14 5h4v14h-4z";
 let playing = false;
 
-function renderStatus(ok) {
-  status.textContent = ok ? "" : "⚠️ 该页面未暴露 __seek，时间轴仅作参考，页面自动播放";
+const frameOrigin = (() => {
+  try { return frameSrc ? new URL(frameSrc, location.href).origin : ""; } catch { return ""; }
+})();
+const STATUS_TEXT = {
+  seekable: "",
+  missing: "⚠️ 该页面未暴露 window.__seek(tMs)，时间轴只改时钟、画面按页面自身动画播放",
+  "cross-origin": "⚠️ 源页面与预览壳跨源（" + frameOrigin + "），浏览器不允许读取 iframe 内部，时间轴只改时钟。" +
+    "要逐帧定位请改用内联 HTML、file:// 本地文件，或与预览同源的页面（跨源代理见 README「导出前预览」）",
+  "seek-error": "⚠️ 页面暴露了 window.__seek，但调用时报错；时间轴只改时钟，请检查页面 __seek 实现",
+};
+let lastStatus = null;
+
+function renderStatus(state) {
+  if (state === lastStatus) return;
+  lastStatus = state;
+  status.textContent = STATUS_TEXT[state] ?? "";
+  status.dataset.state = state;
 }
 
 function seekTo(ms) {

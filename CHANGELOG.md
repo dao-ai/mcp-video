@@ -8,6 +8,11 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **HTTP 模式支持多客户端 / 客户端重连**：以前全进程共用一个 `StreamableHTTPServerTransport`，第二个客户端 `initialize` 直接返回 400「Server already initialized」，客户端进程重启后必须重启服务。现在每个会话各建一套 server + transport（按 `mcp-session-id` 分桶），`initialize` 无会话 ID 时新建会话，未知会话 ID 返回 404 并提示重新 `initialize`。客户端异常退出不发 `DELETE` 的会话按空闲时长回收（`VIDEO_MCP_SESSION_IDLE_MS`，默认 1 小时），`shutdown` 逐个关闭。为此把 `McpServer` 构造改成 `createMcpServer()` 工厂，stdio 仍只用一套。
+- **预览页不再把「跨源」误报成「页面未暴露 `__seek`」**：外壳页现在分三态判定——同源且有 `__seek`（可逐帧定位）、同源但没 `__seek`（提示页面未暴露）、跨源（提示浏览器禁止读取 iframe 内部、时间轴只改时钟，并给出改用内联 HTML / `file:///` / 同源代理的建议），状态栏文案与 `data-state` 一一对应；另外补了「暴露了 `__seek` 但调用抛错」的提示。
+
 ## [0.15.0] - 2026-12-23
 
 ### 新增

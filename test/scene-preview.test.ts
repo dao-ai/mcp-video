@@ -75,6 +75,18 @@ describe("scene preview session", () => {
     assert.match(html, /window\.__seek/);
   });
 
+  it("外壳页区分跨源、未暴露与可 seek 三种状态", () => {
+    const html = renderScenePreviewPage(registerScenePreview(baseInput));
+    // 三态各自的判定与文案都在页内脚本里，跨源不再被误报成「未暴露 __seek」
+    assert.match(html, /return "cross-origin"/);
+    assert.match(html, /return "missing"/);
+    assert.match(html, /return "seekable"/);
+    assert.match(html, /跨源/);
+    assert.match(html, /浏览器不允许读取 iframe 内部/);
+    assert.match(html, /未暴露 window\.__seek/);
+    assert.match(html, /status\.dataset\.state = state/);
+  });
+
   it("过期会话被清理并回收临时文件", async () => {
     let cleaned = 0;
     const scene = registerScenePreview({

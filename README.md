@@ -78,6 +78,18 @@ Authorization: Bearer <令牌>
 
 导出前的源页面预览入口：`/scene/<previewId>`（`preview_scene` 工具生成）。页面按目标画幅框住画面，拖时间轴调用页面 `window.__seek(tMs)` 逐帧定位；内联 / 本地文件由同源 `/scene/<previewId>/page` 下发。预览链接可直接带 `?token=<令牌>` 在浏览器打开（与 Bearer 等效校验），无需手动填请求头；会话约 30 分钟过期，落地的临时 HTML 自动清理。
 
+预览状态栏会区分三种情况，不再一律说「页面未暴露 `__seek`」：
+
+| 状态 | 判定 | 时间轴行为 |
+| --- | --- | --- |
+| 可逐帧定位 | 同源，且页面有 `window.__seek(tMs)` | 拖动即驱动页面画面 |
+| 页面未暴露 `__seek` | 同源，但页面没有 `__seek` | 只改时钟，画面按页面自身动画播放 |
+| 与预览页跨源 | iframe 指向另一个源（如 `http://localhost:3100` 的 Next dev server，而预览壳在 `127.0.0.1:3011`） | 浏览器禁止读 iframe 内部，只改时钟 |
+
+跨源是浏览器的同源策略，不是页面写错了：要让 Next dev server 的页面也能逐帧定位，改用内联 HTML、`file:///` 本地文件，或让预览页和页面同源（例如反向代理到同一地址）。
+
+HTTP 模式每个客户端会话各有一套 server + transport（按 `mcp-session-id` 分桶），客户端进程重启后直接重连即可，不必重启服务；客户端异常退出不发 `DELETE` 的会话会按空闲时长回收。
+
 > **适用形态**：`preview_scene` 工具、`/scene/<id>` 源页面预览和 `/preview/<jobId>` 成片预览都挂在常驻 HTTP 服务上，**仅 MCP / HTTP 形态可用**。纯命令行（`render` / `still` / `poster` 等一次性 CLI 进程）没有对应的预览子命令；CLI 链路核对画面用 `still` 出某一时刻的静帧 PNG/JPG。
 
 支持 MCP Apps 的客户端会收到 `_meta.ui.resourceUri`，并读取 `ui://mcp-video/preview/<jobId>` 的 HTML 资源直接在对话中展示资产状态；不支持 MCP Apps 的客户端仍可使用 HTTP `/preview/<jobId>`。
@@ -582,6 +594,7 @@ experimental: { mcpServer: true }
 | `VIDEO_MCP_BASE_URL` | 读 dev lock，兜底 `http://localhost:3000` | Next.js 服务地址（显式指定时最优先） |
 | `VIDEO_MCP_NEXT_APP_DIR` | 自动向上查找 | 直接指定 Next 项目根（找不到 lock 时用） |
 | `VIDEO_MCP_SKIP_PREFLIGHT` | 未设置 | 设为 `1` 关闭 `/_next/mcp` 编译预检 |
+| `VIDEO_MCP_SESSION_IDLE_MS` | `3600000`（1 小时） | HTTP 会话空闲多久后被回收（客户端不发 `DELETE` 时的兜底） |
 | `VIDEO_MCP_OUTPUT_DIR` | `./renders` | 成片输出目录 |
 | `VIDEO_MCP_WORK_DIR` | 系统临时目录 | 帧序列临时目录 |
 | `VIDEO_MCP_MAX_CONCURRENCY` | `1` | 同时渲染的任务数上限，超出的排队 |
