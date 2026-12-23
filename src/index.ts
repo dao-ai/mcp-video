@@ -82,6 +82,13 @@ import {
   renderScenePreviewPage,
   sceneInlineFilePath,
 } from "./scene-preview.js";
+import {
+  parseSceneProxyPath,
+  proxySceneRequest,
+  proxySceneUpgrade,
+  sceneProxyEnabled,
+  sceneProxyOrigin,
+} from "./scene-proxy.js";
 import { recoverStatusAfterRestart } from "./recovery.js";
 import { DiskTaskStore } from "./task-store.js";
 import { spawn } from "node:child_process";
@@ -1702,6 +1709,10 @@ server.registerTool(
     } else {
       lines.push("⚠️ 当前未以 --http 模式启动（缺少 VIDEO_MCP_HTTP_TOKEN），预览链接不可直接打开；用 --http 启动服务后再查看。");
     }
+    const proxied = Boolean(!servedInline && sceneProxyOrigin(target.url));
+    if (proxied) {
+      lines.push("外部站点经同源代理加载（/scene/<id>/proxy/…），预览壳能直接调用页面 window.__seek(tMs)，拖时间轴即可逐帧定位。");
+    }
     lines.push("确认画面满意后，再调 render_video / render_storyboard 正式出片。");
 
     return {
@@ -1716,6 +1727,7 @@ server.registerTool(
         startOffsetSec,
         sourceUrl: target.url,
         servedInline,
+        proxied,
       },
     };
   },
@@ -4088,8 +4100,12 @@ async function startHttpServer(args: {
         res.end(JSON.stringify({ error: "Not found" }));
         return;
       }
+      const proxied = parseSceneProxyPath(url.pathname);
       const clientKey = req.socket.remoteAddress ?? "unknown";
+      // 同源代理要一次性拉几十个 chunk，逐个子资源计数会把一次页面加载打成 429；
+      // 代理只能访问已登记场景的目标 origin，范围有限，所以不参与限流。
       if (
+        !proxied &&
         !rateLimitAllowed(
           rateBuckets,
           clientKey,
@@ -4109,9 +4125,12 @@ async function startHttpServer(args: {
         }));
         return;
       }
+      // 代理前缀是能力 URL：iframe 里的资源请求带不上 ?token=，靠场景 UUID 保密性放行，
+      // 且只能转发到该场景登记的 origin。
       const authorized =
         bearerAuthorized(req.headers.authorization, args.token) ||
-        queryTokenAuthorized(req, args.token);
+        queryTokenAuthorized(req, args.token) ||
+        Boolean(proxied && sceneProxyEnabled());
       if (!authorized) {
         res.writeHead(401, {
           "content-type": "application/json",
@@ -4123,9 +4142,25 @@ async function startHttpServer(args: {
       }
 
       if (url.pathname.startsWith("/scene/")) {
-        if (req.method !== "GET") {
-          res.writeHead(405, { allow: "GET" });
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          res.writeHead(405, { allow: "GET, HEAD" });
           res.end();
+          return;
+        }
+        if (proxied) {
+          const proxyScene = getScenePreview(proxied.sceneId);
+          if (!proxyScene) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "Preview not found or expired" }));
+            return;
+          }
+          await proxySceneRequest({
+            scene: proxyScene,
+            rest: proxied.rest + url.search,
+            method: req.method,
+            headers: req.headers,
+            res,
+          });
           return;
         }
         const rest = decodeURIComponent(url.pathname.slice("/scene/".length));
@@ -4349,6 +4384,29 @@ async function startHttpServer(args: {
   });
 
   activeHttpServer = { host: args.host, port: args.port, token: args.token };
+
+  // WebSocket upgrade：预览代理要转发 Next dev 的 HMR，否则客户端组件不挂载
+  httpServer.on("upgrade", (req, socket, head) => {
+    const pathname = (req.url ?? "/").split("?")[0];
+    const proxiedUpgrade = parseSceneProxyPath(pathname);
+    if (!proxiedUpgrade) {
+      socket.destroy();
+      return;
+    }
+    const proxyScene = getScenePreview(proxiedUpgrade.sceneId);
+    if (!proxyScene) {
+      socket.destroy();
+      return;
+    }
+    const search = (req.url ?? "").includes("?") ? `?${(req.url ?? "").split("?").slice(1).join("?")}` : "";
+    proxySceneUpgrade({
+      scene: proxyScene,
+      rest: proxiedUpgrade.rest + search,
+      req,
+      socket,
+      head,
+    });
+  });
 
   await new Promise<void>((resolve, reject) => {
     httpServer.once("error", reject);

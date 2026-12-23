@@ -34,16 +34,33 @@ describe("scene preview session", () => {
     assert.equal(found?.durationSec, 6);
   });
 
-  it("内联/本地文件走同源 /page 下发，外部站点嵌原地址", () => {
+  it("内联/本地文件走同源 /page 下发，外部站点走同源代理", () => {
     const inline = registerScenePreview(baseInput);
     assert.equal(sceneFrameSrc(inline), `/scene/${inline.id}/page`);
 
     const external = registerScenePreview({
       ...baseInput,
-      targetUrl: "https://example.com/render/demo",
+      targetUrl: "https://example.com/render/demo?x=1",
       servedInline: false,
     });
-    assert.equal(sceneFrameSrc(external), "https://example.com/render/demo");
+    assert.equal(
+      sceneFrameSrc(external),
+      `/scene/${external.id}/proxy/render/demo?x=1`,
+    );
+  });
+
+  it("关闭代理时外部站点退回原地址（跨源，时间轴只改时钟）", () => {
+    process.env.VIDEO_MCP_SCENE_PROXY = "0";
+    try {
+      const external = registerScenePreview({
+        ...baseInput,
+        targetUrl: "https://example.com/render/demo",
+        servedInline: false,
+      });
+      assert.equal(sceneFrameSrc(external), "https://example.com/render/demo");
+    } finally {
+      delete process.env.VIDEO_MCP_SCENE_PROXY;
+    }
   });
 
   it("把 file:// 目标解析回磁盘路径", () => {

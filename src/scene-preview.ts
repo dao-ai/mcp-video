@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { escapeHtml } from "./preview.js";
+import { sceneProxyFrameSrc } from "./scene-proxy.js";
 
 /** 导出前的场景预览会话：只挂源页面供浏览器查看，不采集帧、不编码。 */
 export interface ScenePreview {
@@ -59,9 +60,11 @@ export function getScenePreview(id: string): ScenePreview | undefined {
   return scenes.get(id);
 }
 
-/** iframe 实际加载地址：内联/本地文件走同源下发，外部站点直接嵌原地址。 */
+/** iframe 实际加载地址：内联/本地文件走同源下发，外部站点走同源代理（可关），
+ *  代理不可用时才退回原地址（那时预览壳读不到 iframe 内部，时间轴只改时钟）。 */
 export function sceneFrameSrc(scene: ScenePreview): string {
-  return scene.servedInline ? `/scene/${scene.id}/page` : scene.targetUrl;
+  if (scene.servedInline) return `/scene/${scene.id}/page`;
+  return sceneProxyFrameSrc(scene) ?? scene.targetUrl;
 }
 
 /** 内联 / 本地文件落地的磁盘路径（供 /page 路由回读）。 */
