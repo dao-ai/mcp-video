@@ -80,6 +80,13 @@ Authorization: Bearer <令牌>
 
 外部 http(s) 站点默认走**场景子域名同源代理**：打开 `/scene/<previewId>` 会 302 到 `http://<previewId>.scene.localhost:<端口>/__preview`，页面本身在 `<previewId>.scene.localhost:<端口>` 上按**原站路径**透传（`/render/demo` 还是 `/render/demo`），因此与预览壳同源、能直接调 `window.__seek`，同时保留原站的客户端路由（子路径改写在 Next dev 下会破坏 hydration，故不采用）。HMR 的 WebSocket 也一并转发。`*.localhost` 由浏览器自身解析到回环地址；需要给远程客户端用时把域名换成自有域名并自行解析。设置 `VIDEO_MCP_SCENE_PROXY=0` 可关闭代理，外部站点退回「与预览页跨源」。
 
+代理的适用边界（本地开发够用，做公网服务前要补齐）：
+
+- **`*.localhost` 只在「浏览器 + 同一台机器」成立**。手机、云主机、别人电脑上的浏览器访问 `<id>.scene.localhost` 会解析到自己身上，预览打不开。这类场景请直接访问内联 HTML / `file:///` 场景，或把服务放到自有域名下（届时需要把 `<id>.scene.localhost` 换成对应域名的子域解析）。
+- **只接管相对路径请求**。页面里写死绝对地址的资源或接口（如 `http://localhost:4000/api/...`）仍直连源站，跨源时会被 CORS 挡；改写 HTML 里的绝对地址会重新踩 hydration 的坑，因此不提供。
+- **不做限流**。一次页面加载会有几十个子请求，逐条计数会把正常预览打成 429，所以场景子域名分支不参与限流，也不走 `VIDEO_MCP_HTTP_ALLOWED_HOSTS` 白名单；它只服务已登记的会话（`previewId` 是随机 UUID），预览会话 30 分钟自然过期。
+- **不转发令牌**。`authorization` 头被剥离，`referer` 改写成源站自身，浏览器 `cookie` 仍按原样转发给源站（同机本地使用可接受，放到公网前请自行评估）。
+
 预览状态栏会区分四种情况，不再一律说「页面未暴露 `__seek`」：
 
 | 状态 | 判定 | 时间轴行为 |

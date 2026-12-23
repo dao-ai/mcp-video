@@ -12,7 +12,7 @@ import type { IncomingMessage } from "node:http";
 import fsSync from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { CallToolResult, GetTaskResult } from "@modelcontextprotocol/sdk/types.js";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
@@ -618,8 +618,7 @@ async function pruneJobRecords(maxAgeDays = 14): Promise<void> {
 /* 计划任务/脚本没有 MCP 客户端，需要一条一次性的出片命令：
    node dist/index.js render --page /render/demo --duration 8 --name demo */
 
-interface CliArgs {
-  [key: string]: string | boolean;
+interface CliArgs {  [key: string]: string | boolean;
 }
 
 function parseCliArgs(argv: string[]): CliArgs {
@@ -4019,7 +4018,14 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 10 * 1024 * 1024): 
   }
 }
 
-async function startHttpServer(args: {
+export interface HttpServerHandle {
+  /** 实际监听端口（传 0 时由系统分配） */
+  port: number;
+  close: () => Promise<void>;
+}
+
+// 供 HTTP 层测试用：`port: 0` 起临时端口，`installSignalHandlers: false` 不抢进程信号
+export async function startHttpServer(args: {
   host: string;
   port: number;
   token: string;
@@ -4027,7 +4033,9 @@ async function startHttpServer(args: {
   allowedOrigins: string[];
   rateLimitMax: number;
   rateLimitWindowMs: number;
-}): Promise<void> {
+  /** 测试里关掉，避免抢进程的 SIGINT/SIGTERM */
+  installSignalHandlers?: boolean;
+}): Promise<HttpServerHandle> {
   // 每个客户端会话一套 server + transport：SDK 的 Server 只能初始化一次，
   // 共用一套时第二个客户端 initialize 会被拒（Server already initialized），
   // 客户端重启就只能重启服务。按 mcp-session-id 分桶后重连即新会话。
@@ -4420,8 +4428,6 @@ async function startHttpServer(args: {
     });
   });
 
-  activeHttpServer = { host: args.host, port: args.port, token: args.token };
-
   // WebSocket upgrade：预览代理要转发 Next dev 的 HMR，否则客户端组件不挂载
   httpServer.on("upgrade", (req, socket, head) => {
     const sceneId = sceneIdFromHost(req.headers.host);
@@ -4447,8 +4453,12 @@ async function startHttpServer(args: {
     });
   });
 
+  const address = httpServer.address();
+  const boundPort = typeof address === "object" && address ? address.port : args.port;
+  activeHttpServer = { host: args.host, port: boundPort, token: args.token };
+
   console.error(
-    `[mcp-video] v${VERSION} 已就绪（Streamable HTTP http://${args.host}:${args.port}/mcp）`,
+    `[mcp-video] v${VERSION} 已就绪（Streamable HTTP http://${args.host}:${boundPort}/mcp）`,
   );
 
   // 长期运行的 HTTP 服务需要定期清理过期任务/幂等键，否则目录会无限堆积
@@ -4478,10 +4488,16 @@ async function startHttpServer(args: {
       await sessionServer.close().catch(() => undefined);
     }
     sessions.clear();
+    // 长连接的预览 / SSE 客户端不断开的话 close() 会一直等（进程收到 SIGTERM 时尤其明显）
+    httpServer.closeAllConnections();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   };
-  process.once("SIGINT", () => void shutdown().finally(() => process.exit(0)));
-  process.once("SIGTERM", () => void shutdown().finally(() => process.exit(0)));
+  if (args.installSignalHandlers !== false) {
+    process.once("SIGINT", () => void shutdown().finally(() => process.exit(0)));
+    process.once("SIGTERM", () => void shutdown().finally(() => process.exit(0)));
+  }
+
+  return { port: boundPort, close: shutdown };
 }
 
 async function main() {
@@ -4631,10 +4647,24 @@ async function main() {
   console.error(`[mcp-video] v${VERSION} 已就绪（stdio）`);
 }
 
-main().catch((err) => {
-  console.error("[mcp-video] 启动失败：", err);
-  process.exit(1);
-});
+// 被当模块 import 时（单元测试、HTTP 路由测试）不要顺手起 stdio 服务。
+// 用 realpath 比较，`npm i -g` 后的 bin 软链也能正确认成「直接运行」。
+function isDirectRun(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return fsSync.realpathSync(entry) === fsSync.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  main().catch((err) => {
+    console.error("[mcp-video] 启动失败：", err);
+    process.exit(1);
+  });
+}
 
 
 

@@ -6,7 +6,7 @@
 - **纯修复、纯性能** → patch
 - 破坏性变更（参数改名、默认值改动导致行为不同）会在当条里明确写「不兼容」
 
-## [Unreleased]
+## [0.16.0] - 2026-12-23
 
 ### 新增
 
@@ -18,6 +18,11 @@
 - **HTTP 模式支持多客户端 / 客户端重连**：以前全进程共用一个 `StreamableHTTPServerTransport`，第二个客户端 `initialize` 直接返回 400「Server already initialized」，客户端进程重启后必须重启服务。现在每个会话各建一套 server + transport（按 `mcp-session-id` 分桶），`initialize` 无会话 ID 时新建会话，未知会话 ID 返回 404 并提示重新 `initialize`。客户端异常退出不发 `DELETE` 的会话按空闲时长回收（`VIDEO_MCP_SESSION_IDLE_MS`，默认 1 小时），`shutdown` 逐个关闭。为此把 `McpServer` 构造改成 `createMcpServer()` 工厂，stdio 仍只用一套。
 - **预览页不再把「跨源」误报成「页面未暴露 `__seek`」**：外壳页现在分三态判定——同源且有 `__seek`（可逐帧定位）、同源但没 `__seek`（提示页面未暴露）、跨源（提示浏览器禁止读取 iframe 内部、时间轴只改时钟，并给出改用内联 HTML / `file:///` / 同源代理的建议），状态栏文案与 `data-state` 一一对应；另外补了「暴露了 `__seek` 但调用抛错」的提示。
 - **页面刚加载就误报「未暴露 `__seek`」**：客户端组件的 `window.__seek` 要等 hydration + `useEffect` 才挂上，此前 iframe `load` 时立刻判定，慢一点就闪一条「未暴露」警告。现在 load 后先进入探测态（不显示告警），每 200 ms 复探，出现即转为可逐帧定位，4 秒仍没有才判定未暴露。
+
+### 内部
+
+- `startHttpServer()` 改为导出并返回 `{ port, close }`（传 `port: 0` 起临时端口、`installSignalHandlers: false` 不抢进程信号），新增 `test/http-scene-proxy.test.ts` 覆盖 302 跳转、`/__preview` 401/405、未知场景 404、原路径透传、源站跳转改写、令牌不泄漏；为此 `index.ts` 的入口改成 `isDirectRun()` 守卫，被 import 时不再顺手起 stdio 服务。
+- `shutdown` 里补 `httpServer.closeAllConnections()`，SIGTERM 不再被长连接拖住。
 
 ## [0.15.0] - 2026-12-23
 
