@@ -34,7 +34,7 @@ describe("scene preview session", () => {
     assert.equal(found?.durationSec, 6);
   });
 
-  it("内联/本地文件走同源 /page 下发，外部站点走同源代理", () => {
+  it("内联/本地文件走同源 /page 下发，外部站点走场景子域名同源代理", () => {
     const inline = registerScenePreview(baseInput);
     assert.equal(sceneFrameSrc(inline), `/scene/${inline.id}/page`);
 
@@ -43,10 +43,8 @@ describe("scene preview session", () => {
       targetUrl: "https://example.com/render/demo?x=1",
       servedInline: false,
     });
-    assert.equal(
-      sceneFrameSrc(external),
-      `/scene/${external.id}/proxy/render/demo?x=1`,
-    );
+    // 场景子域名上的原样路径：iframe 与预览壳同源，page 路径不被塞前缀
+    assert.equal(sceneFrameSrc(external), "/render/demo?x=1");
   });
 
   it("关闭代理时外部站点退回原地址（跨源，时间轴只改时钟）", () => {
@@ -102,6 +100,9 @@ describe("scene preview session", () => {
     assert.match(html, /浏览器不允许读取 iframe 内部/);
     assert.match(html, /未暴露 window\.__seek/);
     assert.match(html, /status\.dataset\.state = state/);
+    // 页面 load 到 __seek 挂上之间先标 probing，避免误报「未暴露」
+    assert.match(html, /renderStatus\("probing"\)/);
+    assert.match(html, /function probeSeek/);
   });
 
   it("过期会话被清理并回收临时文件", async () => {

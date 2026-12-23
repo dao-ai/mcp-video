@@ -6,26 +6,30 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ScenePreview } from "./scene-preview.js";
 
 /**
- * 预览用的同源反向代理。
+ * 预览用的同源反向代理（子域名方案）。
  *
- * 预览壳（`/scene/<id>`）和外部源页面（比如 `http://localhost:3100` 的 Next dev
- * server）不同源时，浏览器不允许父页读 iframe 内部，`window.__seek` 根本访问不到，
- * 时间轴就成了摆设。这里把源页面经本服务同源转发：
+ * 预览壳与外部源页面不同源时，浏览器不允许父页读 iframe 内部，`window.__seek`
+ * 根本访问不到，时间轴就成了摆设。这里给每个场景分配一个子域名：
  *
- *   iframe src = /scene/<id>/proxy/<原路径>?<query>
+ *   预览壳  http://<id>.scene.localhost:<port>/__preview
+ *   源页面  http://<id>.scene.localhost:<port>/render/demo     ← 原 path 原样转发
  *
- * 同源之后 `contentWindow.__seek` 可以直接调用。代价是 HTML 里的根相对地址、以及
- * 运行时 fetch/XHR 拼的地址都要改写回代理前缀，见 `rewriteSceneProxyHtml`。
+ * 两者同源，且页面路径与原站完全一致（不再改写 HTML），因此 Next dev 的客户端
+ * 路由能正常认路、hydration 正常启动。曾试过 `/scene/<id>/proxy/...` 子路径方案：
+ * 静态页可用，但 Next dev 的客户端组件不挂载（路径被塞进前缀后路由认不出）。
  *
- * 安全边界：只代理**已登记场景的目标 origin**，路径不许跨 origin，所以不是开放代理。
+ * 安全边界：只代理**已登记场景的目标 origin**，路径不许跨 origin，子域名里的
+ * 场景 UUID 本身就是能力凭证，所以不再额外要令牌。
  */
+
+/** 场景子域名的后缀；`*.localhost` 由浏览器解析到 127.0.0.1 */
+export const SCENE_HOST_SUFFIX = ".scene.localhost";
+
+/** 预览壳在场景子域名上的路径 */
+export const SCENE_PREVIEW_PATH = "/__preview";
 
 export function sceneProxyEnabled(): boolean {
   return process.env.VIDEO_MCP_SCENE_PROXY !== "0";
-}
-
-export function sceneProxyPrefix(sceneId: string): string {
-  return `/scene/${sceneId}/proxy`;
 }
 
 /** 外部 http(s) 目标的可代理 origin；内联 / 本地文件 / 关闭代理时返回 undefined */
@@ -33,28 +37,30 @@ export function sceneProxyOrigin(targetUrl: string): string | undefined {
   if (!sceneProxyEnabled()) return undefined;
   if (!/^https?:\/\//i.test(targetUrl)) return undefined;
   try {
-    const url = new URL(targetUrl);
-    return url.origin;
+    return new URL(targetUrl).origin;
   } catch {
     return undefined;
   }
 }
 
-/** 外部场景的 iframe 实际加载地址（同源代理路径，保留原 path 与 query） */
-export function sceneProxyFrameSrc(scene: ScenePreview): string | undefined {
-  const origin = sceneProxyOrigin(scene.targetUrl);
-  if (!origin) return undefined;
-  const url = new URL(scene.targetUrl);
-  return sceneProxyPrefix(scene.id) + (url.pathname || "/") + url.search;
+/** 场景子域名（不含端口） */
+export function sceneHost(sceneId: string): string {
+  return `${sceneId}${SCENE_HOST_SUFFIX}`;
 }
 
-/** 把 `/scene/<id>/proxy/...` 拆成场景 id 与待转发的 path+query */
-export function parseSceneProxyPath(
-  pathname: string,
-): { sceneId: string; rest: string } | undefined {
-  const m = /^\/scene\/([A-Za-z0-9_-]+)\/proxy(\/.*)?$/.exec(pathname);
-  if (!m) return undefined;
-  return { sceneId: m[1], rest: m[2] ?? "/" };
+/** 从 Host 头解析场景 id：`<id>.scene.localhost[:port]` */
+export function sceneIdFromHost(hostHeader: string | undefined): string | undefined {
+  if (!hostHeader) return undefined;
+  const hostname = hostHeader.trim().toLowerCase().replace(/:\d+$/, "");
+  if (!hostname.endsWith(SCENE_HOST_SUFFIX)) return undefined;
+  const id = hostname.slice(0, -SCENE_HOST_SUFFIX.length);
+  return /^[0-9a-f-]{36}$/i.test(id) ? id : undefined;
+}
+
+/** 外部场景在场景子域名上的 iframe 地址：原 path + query */
+export function sceneProxyPath(targetUrl: string): string {
+  const url = new URL(targetUrl);
+  return (url.pathname || "/") + url.search;
 }
 
 const HOP_BY_HOP = new Set([
@@ -70,7 +76,7 @@ const HOP_BY_HOP = new Set([
 
 export interface ProxySceneRequestOptions {
   scene: ScenePreview;
-  /** `/scene/<id>/proxy` 之后的原始 path+query（未经 decode，保留转义） */
+  /** 原始 path+query（保留转义，不做 decode） */
   rest: string;
   method: string;
   headers: IncomingMessage["headers"];
@@ -78,10 +84,7 @@ export interface ProxySceneRequestOptions {
   timeoutMs?: number;
 }
 
-/**
- * 把请求转发到场景登记的 origin 并回写响应。
- * HTML 文档会做地址改写并注入运行时 hook，其他资源原样透传。
- */
+/** 把请求转发到场景登记的 origin 并回写响应（HTML 与各类资源都原样透传） */
 export async function proxySceneRequest(opts: ProxySceneRequestOptions): Promise<void> {
   const origin = sceneProxyOrigin(opts.scene.targetUrl);
   if (!origin) {
@@ -90,11 +93,10 @@ export async function proxySceneRequest(opts: ProxySceneRequestOptions): Promise
   }
   const target = buildTargetUrl(origin, opts.rest);
   if (!target) {
-    sendJson(opts.res, 400, { error: "Invalid proxy path" });
+    sendJson(opts.res, 404, { error: "Invalid proxy path" });
     return;
   }
 
-  const isText = opts.method === "GET";
   const headers: http.OutgoingHttpHeaders = {};
   for (const [key, value] of Object.entries(opts.headers)) {
     const name = key.toLowerCase();
@@ -103,26 +105,16 @@ export async function proxySceneRequest(opts: ProxySceneRequestOptions): Promise
     // 不把本服务的令牌转发给源站点
     if (name === "authorization") continue;
     if (name === "host") continue;
-    if (name === "accept-encoding") continue;
     headers[name] = value;
   }
-  // 让源站点看到自己的 host / referer，dev server 的跨源拦截才不会拦我们
+  // 源站点看到的是自己的 host / origin，dev server 的跨源与 Host 校验才不会拦
   headers["host"] = target.host;
   if (headers["origin"]) headers["origin"] = origin;
   if (headers["referer"]) headers["referer"] = origin + "/";
-  // 不要求压缩，HTML 才能就地改写
-  headers["accept-encoding"] = "identity";
 
-  const response = await requestTarget(target, opts.method, headers, opts.timeoutMs ?? 20000);
+  const response = await requestTarget(target, opts.method, headers, opts.timeoutMs ?? 30000);
   if (!response) {
     sendJson(opts.res, 502, { error: "Proxy request failed" });
-    return;
-  }
-  if (response.status >= 300 && response.status < 400 && response.headers.location) {
-    const location = rewriteLocation(response.headers.location, origin, opts.scene.id);
-    const outHeaders: http.OutgoingHttpHeaders = { location };
-    opts.res.writeHead(response.status, outHeaders);
-    opts.res.end();
     return;
   }
 
@@ -131,31 +123,18 @@ export async function proxySceneRequest(opts: ProxySceneRequestOptions): Promise
     const name = key.toLowerCase();
     if (value === undefined) continue;
     if (HOP_BY_HOP.has(name)) continue;
-    if (name === "content-length" || name === "content-encoding") continue;
     outHeaders[name] = value;
   }
-  outHeaders["cache-control"] = "no-store";
-
-  const contentType = String(response.headers["content-type"] ?? "");
-  if (isText && contentType.toLowerCase().includes("text/html")) {
-    const html = rewriteSceneProxyHtml(response.body.toString("utf8"), opts.scene.id, origin);
-    const buf = Buffer.from(html, "utf8");
-    outHeaders["content-type"] = contentType || "text/html; charset=utf-8";
-    outHeaders["content-length"] = String(buf.byteLength);
-    opts.res.writeHead(response.status, outHeaders);
-    opts.res.end(buf);
-    return;
+  if (response.status >= 300 && response.status < 400 && response.headers.location) {
+    outHeaders["location"] = rewriteLocation(
+      String(response.headers.location),
+      origin,
+      opts.scene.id,
+    );
   }
 
-  outHeaders["content-length"] = String(response.body.byteLength);
   opts.res.writeHead(response.status, outHeaders);
   opts.res.end(opts.method === "HEAD" ? undefined : response.body);
-}
-
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  if (res.headersSent) return;
-  res.writeHead(status, { "content-type": "application/json" });
-  res.end(JSON.stringify(body));
 }
 
 /**
@@ -205,6 +184,12 @@ export function proxySceneUpgrade(opts: {
   opts.socket.on("error", () => upstream.destroy());
 }
 
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.headersSent) return;
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
 function buildTargetUrl(origin: string, rest: string): URL | undefined {
   try {
     const url = new URL(origin + (rest.startsWith("/") ? rest : `/${rest}`));
@@ -215,10 +200,9 @@ function buildTargetUrl(origin: string, rest: string): URL | undefined {
   }
 }
 
-function rewriteLocation(location: string, origin: string, sceneId: string): string {
-  const prefix = sceneProxyPrefix(sceneId);
-  if (location.startsWith(origin)) return prefix + location.slice(origin.length);
-  if (location.startsWith("/") && !location.startsWith("//")) return prefix + location;
+/** 源站的绝对跳转要留在代理里：换回场景子域名上的相对路径 */
+function rewriteLocation(location: string, origin: string, _sceneId: string): string {
+  if (location.startsWith(origin)) return location.slice(origin.length) || "/";
   return location;
 }
 
@@ -258,94 +242,4 @@ function requestTarget(
     req.on("error", () => resolve(undefined));
     req.end();
   });
-}
-
-const RUNTIME_HOOK_FLAG = "__mcpVideoProxied";
-
-/**
- * 改写源页面 HTML：
- * 1. 绝对地址（带 origin）换成代理前缀
- * 2. 根相对属性 / CSS url() 换成代理前缀
- * 3. Next 内联 flight 数据里的 chunk 路径换成代理前缀
- * 4. 注入运行时 hook，兜住 fetch / XHR 拼出来的地址
- */
-export function rewriteSceneProxyHtml(html: string, sceneId: string, origin: string): string {
-  const prefix = sceneProxyPrefix(sceneId);
-  let out = html;
-  // 先处理根相对地址，再处理带 origin 的绝对地址：反过来会把刚加的前缀二次改写
-  out = out.replace(
-    /(\s(?:src|href|action|poster|data-src|data-href)\s*=\s*["'])\/(?!\/)/gi,
-    `$1${prefix}/`,
-  );
-  out = out.replace(/url\((["']?)\/(?!\/)/g, `url($1${prefix}/`);
-  out = out.replace(/(["'\\])\/_next\//g, `$1${prefix}/_next/`);
-  out = out.split(`${origin}/`).join(`${prefix}/`);
-
-  const hook = runtimeHookEnabled() ? `<script>${runtimeHook(prefix, origin)}</script>` : "";
-  if (hook) {
-    if (/<head[^>]*>/i.test(out)) {
-      out = out.replace(/<head[^>]*>/i, (m) => m + hook);
-    } else if (/<html[^>]*>/i.test(out)) {
-      out = out.replace(/<html[^>]*>/i, (m) => m + hook);
-    } else {
-      out = hook + out;
-    }
-  }
-  return out;
-}
-
-/** 关掉运行时 hook 的开关：个别页面自己拼地址时 hook 反而添乱，用它可以对比排查 */
-function runtimeHookEnabled(): boolean {
-  return process.env.VIDEO_MCP_SCENE_PROXY_HOOK !== "0";
-}
-
-function runtimeHook(prefix: string, origin: string): string {
-  // 纯 ES5，避免在旧内核里语法报错；只在页面自己拼地址时兜底
-  return `(function(){
-  if (window.${RUNTIME_HOOK_FLAG}) return;
-  window.${RUNTIME_HOOK_FLAG} = true;
-  var P = ${JSON.stringify(prefix)}, O = ${JSON.stringify(origin)};
-  function fix(u) {
-    if (typeof u !== "string" || !u) return u;
-    if (u.indexOf(O) === 0) return P + u.slice(O.length);
-    if (u.charAt(0) === "/" && u.charAt(1) !== "/" && u.indexOf(P + "/") !== 0) return P + u;
-    return u;
-  }
-  var origFetch = window.fetch;
-  if (origFetch) {
-    window.fetch = function (input, init) {
-      try {
-        if (typeof input === "string") input = fix(input);
-        else if (input && typeof input.url === "string") {
-          var fixed = fix(input.url);
-          if (fixed !== input.url) input = new Request(fixed, input);
-        }
-      } catch (e) {}
-      return origFetch.call(window, input, init);
-    };
-  }
-  var origOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (method, url) {
-    try { arguments[1] = fix(url); } catch (e) {}
-    return origOpen.apply(this, arguments);
-  };
-  // Next dev 的 HMR 走 WebSocket，不带代理前缀就连不上，客户端组件不会挂载
-  var OrigWS = window.WebSocket;
-  if (OrigWS) {
-    var PatchedWS = function (url, protocols) {
-      var fixed = url;
-      try {
-        var u = new URL(String(url), location.href);
-        if (u.host === location.host) fixed = (u.protocol === "wss:" ? "wss:" : "ws:") + "//" + u.host + fix(u.pathname) + u.search;
-      } catch (e) {}
-      return protocols === undefined ? new OrigWS(fixed) : new OrigWS(fixed, protocols);
-    };
-    PatchedWS.prototype = OrigWS.prototype;
-    PatchedWS.CONNECTING = OrigWS.CONNECTING;
-    PatchedWS.OPEN = OrigWS.OPEN;
-    PatchedWS.CLOSING = OrigWS.CLOSING;
-    PatchedWS.CLOSED = OrigWS.CLOSED;
-    window.WebSocket = PatchedWS;
-  }
-})();`;
 }

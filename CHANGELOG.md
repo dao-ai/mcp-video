@@ -8,10 +8,16 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **外部页面的场景子域名同源代理**：`preview_scene` 指向 http(s) 站点时，预览壳不再嵌原地址（跨源读不到 `window.__seek`，时间轴只能改时钟），而是打开 `/scene/<id>` 后 302 到 `http://<id>.scene.localhost:<端口>/__preview`，页面本身在 `<id>.scene.localhost:<端口>` 上按**原站路径原样透传**（`/render/demo` 仍是 `/render/demo`，HTML 不做任何改写），因此与预览壳同源、可直接调 `__seek`，同时保留 Next dev 的客户端路由与 HMR（WebSocket 一并转发）。场景子域名只服务已登记的那一个场景，Host 头解析不到会话即 404，`/__preview` 仍需令牌（Bearer 或 `?token=`）。`VIDEO_MCP_SCENE_PROXY=0` 关闭，退回原行为。实测：Next 16.5.3 演示页经代理后 `__seek` 为函数，时间轴拖到 2 s 画面文字变 `2.01 s`，无 console 错误。
+  - 为什么不走子路径：`/scene/<id>/proxy/<原路径>` 需要改写 HTML 里的 `/_next/`、`url(/` 等前缀，而 Next dev 的客户端路由按 `location.pathname` 认路由，路径被塞前缀后认不出就不启动 hydration——HTML 与源站逐字节等价也照样不挂载（已实测确认）。
+
 ### 修复
 
 - **HTTP 模式支持多客户端 / 客户端重连**：以前全进程共用一个 `StreamableHTTPServerTransport`，第二个客户端 `initialize` 直接返回 400「Server already initialized」，客户端进程重启后必须重启服务。现在每个会话各建一套 server + transport（按 `mcp-session-id` 分桶），`initialize` 无会话 ID 时新建会话，未知会话 ID 返回 404 并提示重新 `initialize`。客户端异常退出不发 `DELETE` 的会话按空闲时长回收（`VIDEO_MCP_SESSION_IDLE_MS`，默认 1 小时），`shutdown` 逐个关闭。为此把 `McpServer` 构造改成 `createMcpServer()` 工厂，stdio 仍只用一套。
 - **预览页不再把「跨源」误报成「页面未暴露 `__seek`」**：外壳页现在分三态判定——同源且有 `__seek`（可逐帧定位）、同源但没 `__seek`（提示页面未暴露）、跨源（提示浏览器禁止读取 iframe 内部、时间轴只改时钟，并给出改用内联 HTML / `file:///` / 同源代理的建议），状态栏文案与 `data-state` 一一对应；另外补了「暴露了 `__seek` 但调用抛错」的提示。
+- **页面刚加载就误报「未暴露 `__seek`」**：客户端组件的 `window.__seek` 要等 hydration + `useEffect` 才挂上，此前 iframe `load` 时立刻判定，慢一点就闪一条「未暴露」警告。现在 load 后先进入探测态（不显示告警），每 200 ms 复探，出现即转为可逐帧定位，4 秒仍没有才判定未暴露。
 
 ## [0.15.0] - 2026-12-23
 

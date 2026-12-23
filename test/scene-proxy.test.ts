@@ -1,13 +1,27 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { describe, it } from "node:test";
 import {
-  parseSceneProxyPath,
-  rewriteSceneProxyHtml,
-  sceneProxyFrameSrc,
+  proxySceneRequest,
+  sceneHost,
+  sceneIdFromHost,
   sceneProxyOrigin,
-  sceneProxyPrefix,
+  sceneProxyPath,
+  SCENE_HOST_SUFFIX,
+  SCENE_PREVIEW_PATH,
 } from "../src/scene-proxy.js";
 import { registerScenePreview } from "../src/scene-preview.js";
+
+const scene = (targetUrl: string) =>
+  registerScenePreview({
+    targetUrl,
+    servedInline: false,
+    width: 1080,
+    height: 1920,
+    durationSec: 4,
+    fps: 30,
+    startOffsetSec: 0,
+  });
 
 describe("scene proxy", () => {
   it("只为 http(s) 目标开启，内联/本地文件不代理", () => {
@@ -23,55 +37,79 @@ describe("scene proxy", () => {
     }
   });
 
-  it("iframe 地址带上原 path 与 query", () => {
-    const scene = registerScenePreview({
-      targetUrl: "http://localhost:3100/render/demo?theme=dark",
-      servedInline: false,
-      width: 1080,
-      height: 1920,
-      durationSec: 4,
-      fps: 30,
-      startOffsetSec: 0,
-    });
+  it("场景子域名可解析回场景 id", () => {
+    const id = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+    assert.equal(sceneHost(id), `${id}${SCENE_HOST_SUFFIX}`);
+    assert.equal(sceneIdFromHost(`${id}.scene.localhost:3011`), id);
+    assert.equal(sceneIdFromHost(`${id}.SCENE.localhost`), id);
+    assert.equal(sceneIdFromHost("127.0.0.1:3011"), undefined);
+    assert.equal(sceneIdFromHost(`not-a-uuid.scene.localhost:3011`), undefined);
+    assert.equal(sceneIdFromHost(undefined), undefined);
+  });
+
+  it("iframe 地址保留原站 path 与 query（路径形状不变，页面才能同源认路）", () => {
     assert.equal(
-      sceneProxyFrameSrc(scene),
-      `${sceneProxyPrefix(scene.id)}/render/demo?theme=dark`,
+      sceneProxyPath("http://localhost:3100/render/demo?theme=dark"),
+      "/render/demo?theme=dark",
     );
+    assert.equal(sceneProxyPath("https://example.com"), "/");
+    assert.equal(SCENE_PREVIEW_PATH, "/__preview");
   });
 
-  it("解析代理路径，拒绝其他形状", () => {
-    const id = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
-    assert.deepEqual(parseSceneProxyPath(`/scene/${id}/proxy`), { sceneId: id, rest: "/" });
-    assert.deepEqual(parseSceneProxyPath(`/scene/${id}/proxy/_next/static/a.js`), {
-      sceneId: id,
-      rest: "/_next/static/a.js",
+  it("把请求转发到目标 origin 并回写响应", async () => {
+    const upstream = http.createServer((req, res) => {
+      assert.equal(req.headers.host, `localhost:${port}`);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<h1>${req.url}</h1>`);
     });
-    assert.equal(parseSceneProxyPath(`/scene/${id}`), undefined);
-    assert.equal(parseSceneProxyPath(`/scene/${id}/page`), undefined);
-    assert.equal(parseSceneProxyPath(`/preview/${id}/proxy/x`), undefined);
-  });
+    const port = await new Promise<number>((resolve) => {
+      upstream.listen(0, "127.0.0.1", () => {
+        const address = upstream.address();
+        resolve(typeof address === "object" && address ? address.port : 0);
+      });
+    });
 
-  it("HTML 改写把绝对/根相对地址换成代理前缀，并注入运行时 hook", () => {
-    const id = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
-    const prefix = sceneProxyPrefix(id);
-    const html = `<!doctype html><html><head><meta charset="utf-8">
-<script src="/_next/static/chunks/a.js"></script>
-<link rel="stylesheet" href="/_next/static/css/a.css">
-<style>body{background:url(/img/bg.png)}</style>
-<script>self.__next_f.push([1,"\\"/_next/static/chunks/b.js\\""])</script>
-</head><body><a href="http://localhost:3100/about">about</a>
-<img src="//cdn.example.com/x.png"></body></html>`;
-    const out = rewriteSceneProxyHtml(html, id, "http://localhost:3100");
+    const ok = scene(`http://localhost:${port}/render/demo`);
+    const captured = await callProxy(ok, "/render/demo?x=1");
+    assert.equal(captured.status, 200);
+    assert.equal(captured.body, "<h1>/render/demo?x=1</h1>");
 
-    assert.match(out, new RegExp(`src="${prefix}/_next/static/chunks/a\\.js"`));
-    assert.match(out, new RegExp(`href="${prefix}/_next/static/css/a\\.css"`));
-    assert.match(out, new RegExp(`url\\(${prefix}/img/bg\\.png\\)`));
-    assert.match(out, new RegExp(`${prefix}/_next/static/chunks/b\\.js`));
-    assert.match(out, new RegExp(`href="${prefix}/about"`));
-    // 协议相对的 CDN 地址不能被改写成代理路径
-    assert.match(out, /src="\/\/cdn\.example\.com\/x\.png"/);
-    // hook 必须排在页面自带脚本之前
-    assert.ok(out.indexOf("__mcpVideoProxied") > 0);
-    assert.ok(out.indexOf("__mcpVideoProxied") < out.indexOf("chunks/a.js"));
+    // 双斜杠路径不会跳出登记 origin：仍由同一 upstream 处理
+    const sneaky = await callProxy(ok, "//example.com/secret");
+    assert.equal(sneaky.status, 200);
+    assert.equal(sneaky.body, "<h1>//example.com/secret</h1>");
+
+    upstream.closeAllConnections();
+    upstream.close();
   });
 });
+
+function callProxy(
+  target: ReturnType<typeof scene>,
+  rest: string,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    let status = 0;
+    let headersWritten = false;
+    const res = {
+      get headersSent() {
+        return headersWritten;
+      },
+      writeHead(next: number) {
+        status = next;
+        headersWritten = true;
+        return res;
+      },
+      end(body?: string | Uint8Array) {
+        resolve({ status, body: body == null ? "" : String(body) });
+      },
+    } as unknown as http.ServerResponse;
+    proxySceneRequest({
+      scene: target,
+      rest,
+      method: "GET",
+      headers: { host: "abc.scene.localhost:3011" },
+      res,
+    }).catch(reject);
+  });
+}

@@ -83,11 +83,12 @@ import {
   sceneInlineFilePath,
 } from "./scene-preview.js";
 import {
-  parseSceneProxyPath,
   proxySceneRequest,
   proxySceneUpgrade,
-  sceneProxyEnabled,
+  sceneHost,
+  sceneIdFromHost,
   sceneProxyOrigin,
+  SCENE_PREVIEW_PATH,
 } from "./scene-proxy.js";
 import { recoverStatusAfterRestart } from "./recovery.js";
 import { DiskTaskStore } from "./task-store.js";
@@ -1711,7 +1712,9 @@ server.registerTool(
     }
     const proxied = Boolean(!servedInline && sceneProxyOrigin(target.url));
     if (proxied) {
-      lines.push("外部站点经同源代理加载（/scene/<id>/proxy/…），预览壳能直接调用页面 window.__seek(tMs)，拖时间轴即可逐帧定位。");
+      lines.push(
+        "外部站点经同源代理加载：预览壳在场景子域名上（<id>.scene.localhost），页面路径与原站一致，因此能直接调用 window.__seek(tMs)，拖时间轴即可逐帧定位。",
+      );
     }
     lines.push("确认画面满意后，再调 render_video / render_storyboard 正式出片。");
 
@@ -4064,6 +4067,50 @@ async function startHttpServer(args: {
         args.allowedOrigins,
       );
 
+      // 场景子域名 `<id>.scene.localhost[:port]`：整台虚拟主机都属于这一个场景，
+      // 路径原样转发（不再改写 HTML），页面因此与预览壳同源、且路径形状与源站一致。
+      const sceneHostId = sceneIdFromHost(req.headers.host);
+      if (sceneHostId) {
+        const scene = getScenePreview(sceneHostId);
+        if (!scene || !sceneProxyOrigin(scene.targetUrl)) {
+          res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+          res.end("Scene preview not found or expired");
+          return;
+        }
+        if (url.pathname === SCENE_PREVIEW_PATH || url.pathname === `${SCENE_PREVIEW_PATH}/`) {
+          if (
+            !bearerAuthorized(req.headers.authorization, args.token) &&
+            !queryTokenAuthorized(req, args.token)
+          ) {
+            res.writeHead(401, {
+              "content-type": "application/json",
+              "www-authenticate": "Bearer",
+            });
+            res.end(JSON.stringify({ error: "Unauthorized" }));
+            return;
+          }
+          if (req.method !== "GET" && req.method !== "HEAD") {
+            res.writeHead(405, { allow: "GET, HEAD" });
+            res.end();
+            return;
+          }
+          res.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+          });
+          res.end(renderScenePreviewPage(scene));
+          return;
+        }
+        await proxySceneRequest({
+          scene,
+          rest: req.url ?? "/",
+          method: req.method ?? "GET",
+          headers: req.headers,
+          res,
+        });
+        return;
+      }
+
       if (!hostAllowed(req.headers.host, args.allowedHosts)) {
         res.writeHead(403, { "content-type": "application/json", ...cors });
         res.end(JSON.stringify({ error: "Forbidden host" }));
@@ -4100,12 +4147,8 @@ async function startHttpServer(args: {
         res.end(JSON.stringify({ error: "Not found" }));
         return;
       }
-      const proxied = parseSceneProxyPath(url.pathname);
       const clientKey = req.socket.remoteAddress ?? "unknown";
-      // 同源代理要一次性拉几十个 chunk，逐个子资源计数会把一次页面加载打成 429；
-      // 代理只能访问已登记场景的目标 origin，范围有限，所以不参与限流。
       if (
-        !proxied &&
         !rateLimitAllowed(
           rateBuckets,
           clientKey,
@@ -4129,8 +4172,7 @@ async function startHttpServer(args: {
       // 且只能转发到该场景登记的 origin。
       const authorized =
         bearerAuthorized(req.headers.authorization, args.token) ||
-        queryTokenAuthorized(req, args.token) ||
-        Boolean(proxied && sceneProxyEnabled());
+        queryTokenAuthorized(req, args.token);
       if (!authorized) {
         res.writeHead(401, {
           "content-type": "application/json",
@@ -4147,22 +4189,6 @@ async function startHttpServer(args: {
           res.end();
           return;
         }
-        if (proxied) {
-          const proxyScene = getScenePreview(proxied.sceneId);
-          if (!proxyScene) {
-            res.writeHead(404, { "content-type": "application/json" });
-            res.end(JSON.stringify({ error: "Preview not found or expired" }));
-            return;
-          }
-          await proxySceneRequest({
-            scene: proxyScene,
-            rest: proxied.rest + url.search,
-            method: req.method,
-            headers: req.headers,
-            res,
-          });
-          return;
-        }
         const rest = decodeURIComponent(url.pathname.slice("/scene/".length));
         const parts = rest.split("/").filter(Boolean);
         const sceneId = parts[0] ?? "";
@@ -4176,6 +4202,17 @@ async function startHttpServer(args: {
         if (!scene) {
           res.writeHead(404, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: "Preview not found or expired" }));
+          return;
+        }
+        // 外部 http(s) 场景：跳到场景子域名上的同源预览壳（路径与原站一致，
+        // 页面才能和 iframe 同源、直接调 window.__seek）。内联 / 本地文件留在本域。
+        if (sub === "" && sceneProxyOrigin(scene.targetUrl)) {
+          const portPart = /:(\d+)$/.exec(req.headers.host ?? "")?.[1];
+          const target =
+            `http://${sceneHost(scene.id)}${portPart ? `:${portPart}` : ""}` +
+            `${SCENE_PREVIEW_PATH}?token=${encodeURIComponent(args.token)}`;
+          res.writeHead(302, { location: target, "cache-control": "no-store" });
+          res.end();
           return;
         }
         if (sub === "page") {
@@ -4387,21 +4424,15 @@ async function startHttpServer(args: {
 
   // WebSocket upgrade：预览代理要转发 Next dev 的 HMR，否则客户端组件不挂载
   httpServer.on("upgrade", (req, socket, head) => {
-    const pathname = (req.url ?? "/").split("?")[0];
-    const proxiedUpgrade = parseSceneProxyPath(pathname);
-    if (!proxiedUpgrade) {
-      socket.destroy();
-      return;
-    }
-    const proxyScene = getScenePreview(proxiedUpgrade.sceneId);
+    const sceneId = sceneIdFromHost(req.headers.host);
+    const proxyScene = sceneId ? getScenePreview(sceneId) : undefined;
     if (!proxyScene) {
       socket.destroy();
       return;
     }
-    const search = (req.url ?? "").includes("?") ? `?${(req.url ?? "").split("?").slice(1).join("?")}` : "";
     proxySceneUpgrade({
       scene: proxyScene,
-      rest: proxiedUpgrade.rest + search,
+      rest: req.url ?? "/",
       req,
       socket,
       head,

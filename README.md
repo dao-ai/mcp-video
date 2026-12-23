@@ -78,15 +78,20 @@ Authorization: Bearer <令牌>
 
 导出前的源页面预览入口：`/scene/<previewId>`（`preview_scene` 工具生成）。页面按目标画幅框住画面，拖时间轴调用页面 `window.__seek(tMs)` 逐帧定位；内联 / 本地文件由同源 `/scene/<previewId>/page` 下发。预览链接可直接带 `?token=<令牌>` 在浏览器打开（与 Bearer 等效校验），无需手动填请求头；会话约 30 分钟过期，落地的临时 HTML 自动清理。
 
-预览状态栏会区分三种情况，不再一律说「页面未暴露 `__seek`」：
+外部 http(s) 站点默认走**场景子域名同源代理**：打开 `/scene/<previewId>` 会 302 到 `http://<previewId>.scene.localhost:<端口>/__preview`，页面本身在 `<previewId>.scene.localhost:<端口>` 上按**原站路径**透传（`/render/demo` 还是 `/render/demo`），因此与预览壳同源、能直接调 `window.__seek`，同时保留原站的客户端路由（子路径改写在 Next dev 下会破坏 hydration，故不采用）。HMR 的 WebSocket 也一并转发。`*.localhost` 由浏览器自身解析到回环地址；需要给远程客户端用时把域名换成自有域名并自行解析。设置 `VIDEO_MCP_SCENE_PROXY=0` 可关闭代理，外部站点退回「与预览页跨源」。
+
+预览状态栏会区分四种情况，不再一律说「页面未暴露 `__seek`」：
 
 | 状态 | 判定 | 时间轴行为 |
 | --- | --- | --- |
 | 可逐帧定位 | 同源，且页面有 `window.__seek(tMs)` | 拖动即驱动页面画面 |
 | 页面未暴露 `__seek` | 同源，但页面没有 `__seek` | 只改时钟，画面按页面自身动画播放 |
-| 与预览页跨源 | iframe 指向另一个源（如 `http://localhost:3100` 的 Next dev server，而预览壳在 `127.0.0.1:3011`） | 浏览器禁止读 iframe 内部，只改时钟 |
+| 与预览页跨源 | iframe 指向另一个源（如关掉代理后的 `http://localhost:3100` 的 Next dev server，而预览壳在 `127.0.0.1:3011`） | 浏览器禁止读 iframe 内部，只改时钟 |
+| `__seek` 调用报错 | 有 `__seek`，但调用抛出异常 | 只改时钟，需要检查页面实现 |
 
-跨源是浏览器的同源策略，不是页面写错了：要让 Next dev server 的页面也能逐帧定位，改用内联 HTML、`file:///` 本地文件，或让预览页和页面同源（例如反向代理到同一地址）。
+页面 `load` 到 `__seek` 挂上之间（客户端组件要等 hydration + `useEffect`）状态栏先保持探测中，4 秒内没出现才判定「未暴露」，避免 hydration 慢时误报。
+
+跨源是浏览器的同源策略，不是页面写错了：默认的代理已覆盖 http(s) 站点；确实跨源时改用内联 HTML、`file:///` 本地文件，或自行把页面和预览壳放到同一源。
 
 HTTP 模式每个客户端会话各有一套 server + transport（按 `mcp-session-id` 分桶），客户端进程重启后直接重连即可，不必重启服务；客户端异常退出不发 `DELETE` 的会话会按空闲时长回收。
 
@@ -595,6 +600,7 @@ experimental: { mcpServer: true }
 | `VIDEO_MCP_NEXT_APP_DIR` | 自动向上查找 | 直接指定 Next 项目根（找不到 lock 时用） |
 | `VIDEO_MCP_SKIP_PREFLIGHT` | 未设置 | 设为 `1` 关闭 `/_next/mcp` 编译预检 |
 | `VIDEO_MCP_SESSION_IDLE_MS` | `3600000`（1 小时） | HTTP 会话空闲多久后被回收（客户端不发 `DELETE` 时的兜底） |
+| `VIDEO_MCP_SCENE_PROXY` | 未设置（开启） | 设为 `0` 关闭外部页面的场景子域名同源代理 |
 | `VIDEO_MCP_OUTPUT_DIR` | `./renders` | 成片输出目录 |
 | `VIDEO_MCP_WORK_DIR` | 系统临时目录 | 帧序列临时目录 |
 | `VIDEO_MCP_MAX_CONCURRENCY` | `1` | 同时渲染的任务数上限，超出的排队 |

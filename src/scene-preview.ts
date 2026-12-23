@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { escapeHtml } from "./preview.js";
-import { sceneProxyFrameSrc } from "./scene-proxy.js";
+import { sceneProxyOrigin, sceneProxyPath } from "./scene-proxy.js";
 
 /** 导出前的场景预览会话：只挂源页面供浏览器查看，不采集帧、不编码。 */
 export interface ScenePreview {
@@ -60,11 +60,12 @@ export function getScenePreview(id: string): ScenePreview | undefined {
   return scenes.get(id);
 }
 
-/** iframe 实际加载地址：内联/本地文件走同源下发，外部站点走同源代理（可关），
- *  代理不可用时才退回原地址（那时预览壳读不到 iframe 内部，时间轴只改时钟）。 */
+/** iframe 实际加载地址：内联/本地文件走同源 /page 下发；外部站点经场景子域名
+ *  同源代理（路径与原站一致，等价于 `/`），代理不可用时才退回原地址。 */
 export function sceneFrameSrc(scene: ScenePreview): string {
   if (scene.servedInline) return `/scene/${scene.id}/page`;
-  return sceneProxyFrameSrc(scene) ?? scene.targetUrl;
+  const proxied = sceneProxyOrigin(scene.targetUrl);
+  return proxied ? sceneProxyPath(scene.targetUrl) : scene.targetUrl;
 }
 
 /** 内联 / 本地文件落地的磁盘路径（供 /page 路由回读）。 */
@@ -159,15 +160,16 @@ code{color:#c7d2fe}
       <input id="timeline" type="range" min="0" max="${maxMs}" step="${stepMs}" value="${startMs}" aria-label="时间轴">
     </div>
     <div class="panel" id="status"></div>
-    <div class="tip">这是导出前的源页面预览，<b>不采集帧、不编码</b>。页面若暴露 <code>window.__seek(tMs)</code>，拖动时间轴可逐帧定位；未暴露时页面按自身动画自动播放。外部 http(s) 站点与预览壳跨源，浏览器不允许读取 iframe 内部，这种情况下时间轴只改时钟——要逐帧定位请用内联 HTML、<code>file:///</code> 本地文件或同源页面。确认满意后再调 <code>render_video</code> / <code>render_storyboard</code> 正式出片。</div>
+    <div class="tip">这是导出前的源页面预览，<b>不采集帧、不编码</b>。页面若暴露 <code>window.__seek(tMs)</code>，拖动时间轴可逐帧定位；未暴露时页面按自身动画自动播放。外部 http(s) 站点默认走场景子域名同源代理（<code>&lt;id&gt;.scene.localhost</code>），页面路径与原站一致，因此也能逐帧定位；只有关掉代理或页面本身没暴露 <code>__seek</code> 时，时间轴才只改时钟。确认满意后再调 <code>render_video</code> / <code>render_storyboard</code> 正式出片。</div>
   </aside>
 </div>
 <script>
 const W = ${width}, H = ${height}, MAX_MS = ${maxMs}, STEP_MS = ${stepMs}, FPS = ${scene.fps};
 const frame = document.getElementById("frame");
-// 同源子页面继承父页链接里的 ?token=，否则 iframe 子请求会被 401 挡住；外部 http(s) 站点是绝对地址，不拼本地令牌
+// 同源子页面继承父页链接里的 ?token=，否则 iframe 子请求会被 401 挡住；
+// 外部 http(s) 站点走场景子域名代理（同源、按场景 UUID 放行），不拼本地令牌
 const frameSrc = frame.getAttribute("src") || "";
-if (frameSrc.startsWith("/")) {
+if (frameSrc.startsWith("/scene/")) {
   frame.src = frameSrc + (frameSrc.includes("?") ? "&" : "?") + location.search.slice(1);
 }
 const stage = document.getElementById("stage");
@@ -213,10 +215,11 @@ const frameOrigin = (() => {
   try { return frameSrc ? new URL(frameSrc, location.href).origin : ""; } catch { return ""; }
 })();
 const STATUS_TEXT = {
+  probing: "",
   seekable: "",
   missing: "⚠️ 该页面未暴露 window.__seek(tMs)，时间轴只改时钟、画面按页面自身动画播放",
   "cross-origin": "⚠️ 源页面与预览壳跨源（" + frameOrigin + "），浏览器不允许读取 iframe 内部，时间轴只改时钟。" +
-    "要逐帧定位请改用内联 HTML、file:// 本地文件，或与预览同源的页面（跨源代理见 README「导出前预览」）",
+    "要逐帧定位请改用内联 HTML、<code>file:///</code> 本地文件，或让页面走同源代理（http(s) 场景默认开启）",
   "seek-error": "⚠️ 页面暴露了 window.__seek，但调用时报错；时间轴只改时钟，请检查页面 __seek 实现",
 };
 let lastStatus = null;
@@ -233,6 +236,38 @@ function seekTo(ms) {
   timeline.value = String(clamped);
   clock.textContent = fmt(clamped) + " / " + fmt(MAX_MS);
   renderStatus(trySeek(clamped));
+}
+
+// 页面 load 完到 __seek 挂上还有一段空窗（客户端组件要等 hydration + useEffect），
+// 这段空窗里判定「未暴露」会误报，所以先标 probing，短轮询到出现或超时再定状态。
+let probeTimer = null;
+let probeDeadline = 0;
+
+function stopProbe() {
+  if (probeTimer !== null) {
+    clearInterval(probeTimer);
+    probeTimer = null;
+  }
+}
+
+function probeSeek() {
+  const state = trySeek(Number(timeline.value));
+  if (state !== "missing") {
+    stopProbe();
+    renderStatus(state);
+    return;
+  }
+  if (Date.now() >= probeDeadline) {
+    stopProbe();
+    renderStatus(state);
+  }
+}
+
+function startProbe() {
+  stopProbe();
+  probeDeadline = Date.now() + 4000;
+  renderStatus("probing");
+  probeTimer = setInterval(probeSeek, 200);
 }
 
 timeline.addEventListener("input", () => seekTo(Number(timeline.value)));
@@ -256,7 +291,7 @@ document.getElementById("nextFrame").addEventListener("click", () => seekTo(Numb
 
 frame.addEventListener("load", () => {
   layout();
-  trySeek(Number(timeline.value));
+  startProbe();
 });
 layout();
 </script>
