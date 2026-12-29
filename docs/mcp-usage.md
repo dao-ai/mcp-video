@@ -206,3 +206,47 @@ openclaw mcp status --verbose              # Gateway 在跑时只能用这个看
 3. **长片超时**：OpenClaw 默认 `requestTimeoutMs` 是 60 秒，`render_video` 出 15 秒以上的片子必然超时。要么按上面写到 180000，要么让智能体改用 `render_storyboard` 分段 + `get_render` 轮询 `jobId`。
 
 OpenClaw 跑在 **WSL** 里时路径、Chromium、systemd 常驻、日常更新流程都不一样，另见 [openclaw-wsl.md](openclaw-wsl.md)。
+
+## 八、dsh（DeepSeek Harness）接入
+
+dsh 的 MCP 不在 `mcpServers` 那种 JSON 里，而是一个 **profile 补丁层**：`~/.dsh/profiles/<profile>/cordis.patch.yml`，用 `@deepseek-ai/dsh-mcp-client` 插件声明 server。Desktop 版的 profile 名固定是 `desktop`。
+
+```yaml
+- insert:
+    - id: mcp-video
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: mcp-video                  # 工具名会变成 mcp__mcp-video__render_video
+        transport: stdio                       # dsh 只认 stdio 和 streamable-http
+        command: 'E:/Program Files/nodejs/node.exe'
+        args:
+          - 'E:/ai/mcp-video/dist/index.js'
+        env:
+          VIDEO_MCP_BASE_URL: http://localhost:3000
+          VIDEO_MCP_OUTPUT_DIR: 'E:/ai/mcp-video/renders'
+        toolCallTimeoutMs: 180000              # 长片必须放大，默认撑不住
+        startupTimeoutMs: 30000
+        failOnStartupError: false              # 画布没起时别连整个 profile 一起挂
+```
+
+写入后**重启 DSH**（bundle 补丁只在启动时加载），日志里能看到 mcp-video 的 server 已注册。
+
+### 直接吃 npm 包
+
+不想要本地仓库时，把 `command`/`args` 换成 npx：
+
+```yaml
+        command: 'npx'
+        args:
+          - '-y'
+          - '@dao-ai/mcp-video'
+```
+
+### 四个 dsh 专有坑
+
+1. **Desktop profile 的 CLI 行为受限**：`dsh --profile desktop ...` 的 boot 和 config-dump 会被 CLI 拒绝，配置只能手改 YAML，或者在 Desktop 界面里改。
+2. **`command` 要写真实系统 node 的绝对路径**。若在别的工具（比如豆包沙箱、workbuddy）里跑过 `where node`，拿到的可能是那个工具私有的 node，Desktop 启动时不存在，结果就是一个静默起不来的 server。
+3. **`serverName` 决定工具前缀**：`mcp__<serverName>__<tool>`，只能 `[A-Za-z0-9_-]{1,32}`，改名字等于改所有工具名，别随手动。
+4. **`failOnStartupError: true` 会让整个 profile 起不来**。画布 3000 没起时 mcp-video 本身仍能启动（只是渲染时报错），所以这里给 `false`；冒烟类是自洽的可以给 `true`。
+
+验证：DSH 里让它「列出 mcp-video 提供了哪些工具」，能报出 6 个工具即通；再让它 `render_still` 出一帧看路径。

@@ -566,6 +566,7 @@ Cursor 同一份 JSON 结构，写进 `%USERPROFILE%\.cursor\mcp.json` 的 `mcpS
 
 三端配置差异、该调哪个工具的判断表、可直接粘贴的提示词、分镜 JSON 与内联 HTML 模板、报错对照表：**[docs/mcp-usage.md](docs/mcp-usage.md)**。
 OpenClaw 接入（Windows 与 WSL 两套）：[docs/mcp-usage.md](docs/mcp-usage.md) 第七节、**[docs/openclaw-wsl.md](docs/openclaw-wsl.md)**。
+dsh（DeepSeek Harness）接入：同上第八节，配置写在 `~/.dsh/profiles/<profile>/cordis.patch.yml`。
 
 长视频记得给客户端留足超时，例如 Claude Code：`$env:MCP_TIMEOUT=120000`。服务端另有 `waitSec` 兜底，超时会先返回 `jobId`。
 
